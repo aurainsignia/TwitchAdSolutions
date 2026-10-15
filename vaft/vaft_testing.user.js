@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft-testing)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      682.0.0
+// @version      683.0.0
 // @description  Multiple solutions for blocking Twitch ads (vaft testing variant)
 // @updateURL    https://github.com/aurainsignia/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
 // @downloadURL  https://github.com/aurainsignia/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
@@ -48,7 +48,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 682;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 683;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft-testing v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -95,7 +95,7 @@
         scope.DisableInAdGapSeek = false;// In-ad frozen-buffer-gap seek (mirrors TTV-AB #33). Default on. Set twitchAdSolutions_disableInAdGapSeek=true to turn it OFF (for A/B isolation of mid-break pause/loading-circle reports).
         scope.DisableInAdFreezeReload = false;// In-ad frozen-playhead reload escalation — readyState-independent backstop for audio-gap CSAI freezes the gap-seek can't catch (observed ~60s stalls). Default on. Set twitchAdSolutions_disableInAdFreezeReload=true to turn it OFF.
         scope.DisablePostBreakWedge = false;// Post-break video-wedge recovery (mirrors GosuDRM/TTV-AB _checkPostBreakWedge, v12.0.0). Detects "audio running, video frozen" after an ad break — playhead advancing while the decoder emits no new frames — via getVideoPlaybackQuality().totalVideoFrames, which the currentTime-based freeze checks can't see. Default on. Set twitchAdSolutions_disablePostBreakWedge=true to turn it OFF.
-        scope.DisableAdOwnedResume = false;// v681 / v68.5.8: a no-interaction pause during a break or the 15s post-break window is Twitch's own ad-transition pause, resumed at break end (watchdog-backed) instead of being read as user intent. Default on. Set twitchAdSolutions_disableAdOwnedResume=true to turn it OFF (every pause is user intent again — the pre-v680 behaviour).
+        scope.DisableAdOwnedResume = false;// v681 / v68.5.8 / v683: a no-interaction pause during a break or the 15s post-break window is Twitch's own ad-transition pause, not user intent. v683 resumes it where it happens through Twitch's player (checks 180/650ms after the pause, at most 3 resumes per break, then left until break end), checks the player 180/650ms after ad start (TTV-AB BackupPlayerTypeSelected parity) and still resumes at break end (watchdog-backed). Default on. Set twitchAdSolutions_disableAdOwnedResume=true to turn it OFF (every pause is user intent again — the pre-v680 behaviour).
         scope.DisableSpliceDiscontinuity = false;// v682: every playlist source switch (native → backup, backup rotation, backup → native) trims the segments the player was already offered and marks the splice with #EXT-X-DISCONTINUITY + continuous DISCONTINUITY-SEQUENCE numbering — the HLS signal that the new source's timestamps do not continue the old ones (GosuDRM/TTV-AB 9.3.2 / 16.0.7 / 19.x). Default on. Set twitchAdSolutions_disableSpliceDiscontinuity=true to turn it OFF (raw backup playlists — the pre-v682 splice).
         scope.DisableBackgroundResume = false;// Issue #255: resume a Twitch-initiated pause while the tab is hidden (retry chain, strike-capped so a deliberate media-key pause is respected). Default on. Set twitchAdSolutions_disableBackgroundResume=true to turn it OFF.
         scope.AvSyncTrace = true;// A/V desync diagnostics (testing): [AV TRACE] logs playlist splices, BLANK_MP4 substitutions and per-track SourceBuffer ranges / timestampOffset changes during ad breaks + 30s after. Set twitchAdSolutions_avSyncTrace=false to silence. Call avSyncMark() in the console when you notice desync.
@@ -525,6 +525,10 @@
                             // Ad-start edge: remember that playback should come back after the break
                             // (mirrors TTV-AB _rememberPlayerPlaybackForAd).
                             armAdResumeIntent(getPlayerAndState()?.player?.getHTMLVideoElement?.());
+                            // Check the player 180/650ms after the ad-start edge (TTV-AB resumes 180/650ms
+                            // after its backup pin): Twitch's ad-transition pause often lands in this
+                            // window, or just before the edge (reclassified as transient above).
+                            scheduleAdOwnedResume('at ad start');
                         } else if (e.data.hasAds) {
                             playerBufferState.adResumeIntentUntil = Date.now() + AdResumeIntentWindowMs;
                         } else if (playerBufferState.inAdBreak) {
@@ -532,7 +536,6 @@
                             // now. The worker's ReloadPlayer / PauseResumePlayer (if any) arrived just
                             // before this message; a CSAI-only break sends no player action at all.
                             playerBufferState.adResumeIntentUntil = Date.now() + AdResumeIntentWindowMs;
-                            playerBufferState.adOwnedPauseLogged = false;
                             playerBufferState.adResumeWatchdogAttempts = 0;
                             playerBufferState.adResumeWatchdogExhaustedLogged = false;
                             resumePlayerAfterAdIfNeeded('after the ad break');
@@ -2502,7 +2505,6 @@
         lastPlaybackControlInteractionAt: 0,
         adResumeIntent: false,// playback should come back after the current / just-ended break
         adResumeIntentUntil: 0,
-        adOwnedPauseLogged: false,
         adResumeWatchdogAttempts: 0,
         adResumeWatchdogExhaustedLogged: false,
         lastAdResumeAt: 0,
@@ -2576,9 +2578,12 @@
     // on the ad-start edge and dropped the moment the user pauses explicitly, so a deliberate
     // mid-break pause stays paused. Opt-out: twitchAdSolutions_disableAdOwnedResume=true.
     const PlaybackControlInteractionWindowMs = 1200;
-    const AdTransientPauseClearWindowMs = 1750;// a no-interaction pause this close before ad detection is the ad's early transition pause
+    const AdTransientPauseClearWindowMs = 5000;// a no-interaction pause this close before ad detection is the ad's early transition pause (v683: was 1750ms — Twitch's page learns of a midroll before the worker sees it in a playlist, so its pause can lead detection by a few seconds)
     const AdResumeIntentWindowMs = 15000;// post-break window during which a still-paused player is resumed
     const AdResumeWatchdogMaxAttempts = 3;// buffer-monitor retries per post-break window
+    const AdOwnedResumeDelaysMs = [180, 650];// v683: resume checks after an ad-owned pause / the ad-start edge (TTV-AB's timing after its backup pin)
+    const AdOwnedResumeMaxPerBreak = 3;// v683: resumes per break before an ad-owned pause is left until break end
+    const adOwnedResumeState = { count: 0, timers: [], capLogged: false };
     const PlayerControlInteractionSelector = '[data-a-target="player-play-pause-button"], [data-a-target="player-overlay-play-button"], [data-a-target="player-overlay-click-handler"], [data-a-target="video-player"], video';
     function isEditableInteractionTarget(target) {
         if (!(target instanceof Element)) return false;
@@ -2586,10 +2591,14 @@
         if (target instanceof HTMLElement && target.isContentEditable) return true;
         return !!target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
     }
+    const PlayerContainerSelector = '.video-player, .persistent-player, [data-a-target="video-player"], [data-a-player-type]';
     function hasPlaybackControlAriaLabel(node) {
         if (!(node instanceof Element)) return false;
+        // Whole words only, and only inside the player: extensions add their own buttons around
+        // it (7TV, FFZ, BTTV) whose labels can contain "play" — "display", "replay", "playlist".
         const label = (node.getAttribute('aria-label') || '').toLowerCase();
-        return label.includes('pause') || label.includes('play') || label.includes('resume');
+        if (!/\b(pause|play|resume)\b/.test(label)) return false;
+        return !!node.closest(PlayerContainerSelector);
     }
     function isLikelyPlaybackControlInteraction(event) {
         if (!event) return false;
@@ -2655,22 +2664,30 @@
         if (explicit) {
             playerBufferState.adResumeIntent = false;// the user does not want playback back after the break
             clearBackgroundResumeTimers();
+            clearAdOwnedResumeTimers();
         }
     }
     function armAdResumeIntent(video) {
+        clearAdOwnedResumeTimers();
+        adOwnedResumeState.count = 0;// fresh per-break resume budget
+        adOwnedResumeState.capLogged = false;
         if (DisableAdOwnedResume) {
             playerBufferState.adResumeIntent = false;
             return;
         }
-        // A no-interaction pause just before the ad was detected is the ad's early transition
+        // A no-interaction pause shortly before the ad was detected is the ad's early transition
         // pause, not the user's — clear it first (TTV-AB _AD_TRANSIENT_PAUSE_CLEAR_WINDOW_MS).
-        if (playerBufferState.userPauseIntent && !playerBufferState.userPausedHadExplicitInteraction
-            && (Date.now() - (playerBufferState.userPausedAt || 0)) <= AdTransientPauseClearWindowMs) {
-            console.log('[AD DEBUG] Pause ' + (Date.now() - playerBufferState.userPausedAt) + 'ms before ad detection had no user interaction — treating it as the ad transition pause, not user intent');
-            playerBufferState.userPauseIntent = false;
-            playerBufferState.loggedPauseIntent = false;
+        // Logged either way, so an older pause that stays "user intent" shows up in the log.
+        if (playerBufferState.userPauseIntent && !playerBufferState.userPausedHadExplicitInteraction) {
+            const pauseAge = Date.now() - (playerBufferState.userPausedAt || 0);
+            if (pauseAge <= AdTransientPauseClearWindowMs) {
+                console.log('[AD DEBUG] Pause ' + pauseAge + 'ms before ad detection had no user interaction — treating it as the ad transition pause, not user intent');
+                playerBufferState.userPauseIntent = false;
+                playerBufferState.loggedPauseIntent = false;
+            } else {
+                console.log('[AD DEBUG] Pause ' + pauseAge + 'ms before ad detection had no user interaction but is older than the ' + AdTransientPauseClearWindowMs + 'ms ad-transition window — keeping it as user intent (unpause by hand if it was Twitch\'s)');
+            }
         }
-        playerBufferState.adOwnedPauseLogged = false;
         playerBufferState.adResumeIntent = !playerBufferState.userPauseIntent && !(video && video.ended);
         playerBufferState.adResumeIntentUntil = Date.now() + AdResumeIntentWindowMs;
     }
@@ -2689,7 +2706,7 @@
     // pause/unpause workaround resets — do that same pause/play through the wrapper. Never play the
     // element behind the wrapper's back: the v680 element fallback left Twitch's state disagreeing
     // with the element, and a retry chain repeated it.
-    function resumeAdOwnedPause(video, context) {
+    function resumeAdOwnedPause(video, context, allowNudge = true) {
         if (playerBufferState.userPauseIntent) return false;
         const player = getPlayerAndState()?.player;
         const current = player?.getHTMLVideoElement?.() || video;
@@ -2697,7 +2714,10 @@
         playerBufferState.lastAdResumeAt = Date.now();
         if (player && typeof player.play === 'function') {
             playPlayer(player, context);
-            if (current.paused && typeof player.pause === 'function') {
+            // allowNudge=false for a first attempt whose caller re-checks shortly after: a wrapper
+            // play() that lands asynchronously would otherwise be answered with a needless
+            // pause/play on the same tick.
+            if (allowNudge && current.paused && typeof player.pause === 'function') {
                 playerBufferState.weJustPaused = Date.now();// our own pause — the pause listener ignores it
                 player.pause();
                 playPlayer(player, context + ' (pause/play)');
@@ -2708,14 +2728,42 @@
         return true;
     }
     // A no-interaction pause during a break or the post-break window is Twitch's own ad-transition
-    // pause. It is NOT fought where it happens (TTV-AB parity): v680 answered every such pause with
-    // an immediate play() and a four-step retry chain, and when Twitch's ad hold re-paused the
-    // element each attempt replayed the same sub-second of content. The resume happens at the
-    // ad-end edge and, if that does not take, from the post-break watchdog in monitorPlayerBuffering.
-    function noteAdOwnedPause(context) {
-        if (playerBufferState.adOwnedPauseLogged) return;
-        playerBufferState.adOwnedPauseLogged = true;
-        console.log('[AD DEBUG] Twitch paused the player ' + context + ' with no user interaction — ad-owned pause, not user intent; ' + (playerBufferState.inAdBreak ? 'leaving it until the break ends, then resuming' : 'the post-break watchdog will resume it'));
+    // pause. v683: resumed where it happens, through Twitch's wrapper, with checks 180ms and 650ms
+    // after the pause (TTV-AB's timing after its backup pin). The v680 stutter/replay came from the
+    // raw backup splice (fixed in v682 by alignPlaylistSplice), not from resuming. Bounded: at most
+    // AdOwnedResumeMaxPerBreak resumes per break — once Twitch keeps re-pausing past that, the
+    // pause is left for the ad-end edge / post-break watchdog in monitorPlayerBuffering. The same
+    // scheduler runs at the ad-start edge, where the player is checked rather than assumed paused.
+    // Never fires against an explicit user pause: recordUserPause(true) clears the timers and the
+    // checks re-test userPauseIntent when they fire.
+    function clearAdOwnedResumeTimers() {
+        for (const t of adOwnedResumeState.timers) clearTimeout(t);
+        adOwnedResumeState.timers = [];
+    }
+    function scheduleAdOwnedResume(context) {
+        clearAdOwnedResumeTimers();
+        if (DisableAdOwnedResume || playerBufferState.userPauseIntent) return;
+        if (adOwnedResumeState.count >= AdOwnedResumeMaxPerBreak) {
+            if (!adOwnedResumeState.capLogged) {
+                adOwnedResumeState.capLogged = true;
+                console.log('[AD DEBUG] Twitch paused the player ' + context + ' again after ' + AdOwnedResumeMaxPerBreak + ' resumes this break — leaving it until the break ends (ad-end edge / post-break watchdog)');
+            }
+            return;
+        }
+        const lastDelay = AdOwnedResumeDelaysMs[AdOwnedResumeDelaysMs.length - 1];
+        for (const delay of AdOwnedResumeDelaysMs) {
+            adOwnedResumeState.timers.push(setTimeout(() => {
+                try {
+                    if (DisableAdOwnedResume || playerBufferState.userPauseIntent || !isAdOwnedPauseContext()) return;
+                    const video = getPlayerAndState()?.player?.getHTMLVideoElement?.();
+                    if (!video || !video.paused || video.ended) return;
+                    if (adOwnedResumeState.count >= AdOwnedResumeMaxPerBreak) return;
+                    adOwnedResumeState.count++;
+                    console.log('[AD DEBUG] Player paused ' + context + ' with no user interaction — ad-owned pause, resuming through the player (' + adOwnedResumeState.count + '/' + AdOwnedResumeMaxPerBreak + ' this break, ' + delay + 'ms check)');
+                    resumeAdOwnedPause(video, 'ad-owned resume ' + delay + 'ms', delay >= lastDelay);
+                } catch {}
+            }, delay));
+        }
     }
     // Break-end resume: whatever the worker decided (reload, pause/play, or — on a CSAI-only
     // break — no player action at all), a player Twitch paused during the break must not stay
@@ -2765,12 +2813,12 @@
                         }
                         if (!DisableAdOwnedResume && isAdOwnedPauseContext()) {
                             // No interaction, during a break or the post-break window: Twitch's own
-                            // ad-transition pause, not user intent. Not fought here (see
-                            // noteAdOwnedPause) — resumed at the ad-end edge / by the post-break
-                            // watchdog. A hidden tab takes the background resume chain (issue #255),
-                            // as TTV-AB resumes unfocused playback mid-break.
-                            noteAdOwnedPause(playerBufferState.inAdBreak ? 'during an ad break' : 'right after an ad break');
-                            if (document.hidden && !DisableBackgroundResume) scheduleBackgroundResume(video);
+                            // ad-transition pause, not user intent. Resumed where it happens (v683,
+                            // see scheduleAdOwnedResume — bounded per break) and again at the ad-end
+                            // edge / by the post-break watchdog if that did not take. A hidden tab
+                            // goes the same way (through the wrapper), as TTV-AB resumes unfocused
+                            // playback mid-break.
+                            scheduleAdOwnedResume(playerBufferState.inAdBreak ? 'during an ad break' : 'right after an ad break');
                             return;
                         }
                         if (document.hidden && !DisableBackgroundResume) {
