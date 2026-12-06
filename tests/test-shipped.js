@@ -8341,6 +8341,409 @@ function forkAvTrace() {
     });
 }
 
+// Ad-owned pause handling. The block is main-thread code inside the IIFE, so the real text is
+// sliced between fixed anchors and run against a fake player, a fake clock and fake timers. What
+// these pin is the arbitration with the recovery the script already had: this code only ever asks
+// the player to play, and it stands down wherever a reload, the hidden-tab guard or the
+// skipped-reload check owns the player.
+const forkBraceFrom = (src, startText) => {
+    const at = src.indexOf(startText);
+    if (at === -1) { throw new Error('not found: ' + startText.slice(0, 60)); }
+    let depth = 0, seen = false;
+    for (let i = at; i < src.length; i++) {
+        if (src[i] === '{') { depth++; seen = true; }
+        else if (src[i] === '}') { depth--; if (seen && depth === 0) { return src.slice(at, i + 1); } }
+    }
+    throw new Error('unbalanced: ' + startText.slice(0, 60));
+};
+function forkResumeBlock(file) {
+    const src = read(file);
+    const a = src.indexOf('    const PlaybackControlInteractionWindowMs = 1200;');
+    const b = src.indexOf('    // Poll the player state to detect and fix buffering caused by ad stream switching', a);
+    assert.ok(a > 0 && b > a, file + ': ad-owned resume block anchors');
+    return src.slice(a, b);
+}
+function forkResumeScope(file, opts) {
+    const o = Object.assign({ disableAdOwnedResume: false, disableBackgroundResume: false }, opts || {});
+    const clock = { now: 1000000 };
+    const timers = [];
+    let nextId = 1;
+    const logs = [];
+    const calls = [];
+    const video = { paused: false, ended: false, isConnected: true };
+    // wrapperNoop: Twitch's state already says "playing", so play() does nothing until a pause() resets it.
+    const player = {
+        wrapperNoop: false,
+        play() { calls.push('wrapper.play'); if (!this.wrapperNoop) { video.paused = false; } },
+        pause() { calls.push('wrapper.pause'); this.wrapperNoop = false; video.paused = true; },
+        getHTMLVideoElement: () => video,
+    };
+    const state = { hidden: false, hasWrapper: true, backgroundTimersCleared: 0 };
+    const listeners = {};
+    const mediaSession = { handlers: {}, setActionHandler(a, h) { this.handlers[a] = h; } };
+    class FakeEl {
+        constructor(p) { Object.assign(this, { label: null, inControl: false, inPlayer: false, editable: false, button: null }, p || {}); }
+        getAttribute(k) { return k === 'aria-label' ? this.label : null; }
+        closest(sel) {
+            if (sel.startsWith('input, textarea')) { return this.editable ? this : null; }
+            if (sel === 'button, [role="button"]') { return this.button; }
+            if (sel.includes('player-play-pause-button')) { return this.inControl ? this : null; }
+            if (sel.includes('.persistent-player')) { return this.inPlayer ? this : null; }
+            return null;
+        }
+        matches(sel) { return sel.includes('player-play-pause-button') && this.inControl; }
+    }
+    class FakeInput extends FakeEl {}
+    class Unused {}
+    const pbs = { inAdBreak: false, userPauseIntent: false, loggedPauseIntent: false, lastReloadAt: 0, weJustPaused: 0 };
+    const names = ['PlaybackControlInteractionWindowMs', 'AdTransientPauseClearWindowMs', 'AdResumeIntentWindowMs', 'AdResumeWatchdogMaxAttempts',
+        'AdOwnedResumeDelaysMs', 'AdOwnedResumeMaxPerBreak', 'AdOwnedResumeReloadStandDownMs', 'SkippedReloadCheckWindowMs', 'adOwnedResumeState',
+        'isLikelyPlaybackControlInteraction', 'rememberPlaybackControlInteraction', 'hasRecentPlaybackControlInteraction',
+        'initPlaybackControlInteractionMonitor', 'recordUserPause', 'armAdResumeIntent', 'hasPendingAdResumeIntent', 'isAdOwnedPauseContext',
+        'isReloadOwningResume', 'resumeAdOwnedPause', 'clearAdOwnedResumeTimers', 'scheduleAdOwnedResume', 'resumePlayerAfterAdIfNeeded',
+        'trackAdBreakForResume', 'runAdResumeWatchdog'];
+    const fn = new Function('playerBufferState', 'getPlayerAndState', 'getPlayerVideoElement', 'playPlayer', 'isDocumentHidden',
+        'clearBackgroundResumeTimers', 'maskAsNative', 'console', 'setTimeout', 'clearTimeout', 'Date', 'window', 'navigator',
+        'Element', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'DisableAdOwnedResume', 'DisableBackgroundResume',
+        forkResumeBlock(file) + '\nreturn { ' + names.join(', ') + ' };');
+    const api = fn(pbs,
+        () => (state.hasWrapper ? { player, state: {} } : null),
+        () => video,
+        (target, context) => { calls.push('play:' + context); target.play(); },
+        () => state.hidden,
+        () => { state.backgroundTimersCleared++; },
+        (f, name) => { f.maskedAs = name; return f; },
+        { log: (m) => logs.push(String(m)) },
+        (f, ms) => { const id = nextId++; timers.push({ id, at: clock.now + ms, f }); return id; },
+        (id) => { const i = timers.findIndex((t) => t.id === id); if (i !== -1) { timers.splice(i, 1); } },
+        { now: () => clock.now },
+        { addEventListener: (type, f, capture) => { (listeners[type] = listeners[type] || []).push({ f, capture }); } },
+        { mediaSession },
+        FakeEl, FakeEl, FakeInput, Unused, Unused, o.disableAdOwnedResume, o.disableBackgroundResume);
+    video.play = () => { calls.push('element.play'); video.paused = false; };
+    const advance = (ms) => {
+        const end = clock.now + ms;
+        for (;;) {
+            const due = timers.filter((t) => t.at <= end).sort((x, y) => x.at - y.at || x.id - y.id)[0];
+            if (!due) { break; }
+            timers.splice(timers.indexOf(due), 1);
+            clock.now = Math.max(clock.now, due.at);
+            due.f();
+        }
+        clock.now = end;
+    };
+    // The banner handler's order: the edge tracker runs, then inAdBreak is assigned.
+    const banner = (hasAds) => { api.trackAdBreakForResume(hasAds); pbs.inAdBreak = hasAds; };
+    // Twitch pausing the element with nobody touching the player, seen by the pause listener.
+    const twitchPause = (context) => { video.paused = true; api.scheduleAdOwnedResume(context || 'during an ad break'); };
+    return Object.assign(api, { pbs, clock, timers, logs, calls, video, player, state, listeners, mediaSession, FakeEl, FakeInput, advance, banner, twitchPause });
+}
+function forkAdOwnedResume() {
+    console.log('\n--- fork: ad-owned pause handling ---');
+    const count = (arr, s) => arr.filter((x) => x === s).length;
+    for (const file of FORK_FILES) {
+        check(file + ': a no-interaction pause during a break is resumed through the player 180ms later, and only then', () => {
+            const s = forkResumeScope(file);
+            s.banner(true);
+            s.advance(1000);
+            assert.deepStrictEqual(s.calls, [], 'a playing player is checked at ad start, not touched');
+            s.twitchPause();
+            s.advance(179);
+            assert.deepStrictEqual(s.calls, []);
+            s.advance(1);
+            assert.deepStrictEqual(s.calls, ['play:ad-owned resume 180ms', 'wrapper.play']);
+            assert.strictEqual(s.video.paused, false);
+            s.advance(2000);
+            assert.strictEqual(s.calls.length, 2, 'the 650ms check finds it playing and does nothing');
+            assert.strictEqual(s.pbs.userPauseIntent, false, 'an ad-owned pause is never recorded as the user\'s');
+            assert.ok(s.logs[0].includes('Player paused during an ad break with no user interaction — ad-owned pause, resuming through the player (1/3 this break, 180ms check)'), s.logs[0]);
+        });
+        check(file + ': a wrapper whose play() is a no-op gets one pause/play through the wrapper, at the 650ms check only', () => {
+            const s = forkResumeScope(file);
+            s.banner(true);
+            s.player.wrapperNoop = true;
+            s.twitchPause();
+            s.advance(200);
+            assert.deepStrictEqual(s.calls, ['play:ad-owned resume 180ms', 'wrapper.play'], 'the first check never nudges');
+            assert.strictEqual(s.video.paused, true);
+            s.advance(500);
+            assert.deepStrictEqual(s.calls.slice(2), ['play:ad-owned resume 650ms', 'wrapper.play', 'wrapper.pause', 'play:ad-owned resume 650ms (pause/play)', 'wrapper.play']);
+            assert.strictEqual(s.video.paused, false);
+            assert.ok(s.pbs.weJustPaused > 0 && s.clock.now - s.pbs.weJustPaused <= 50, 'the nudge marks its own pause so the pause listener ignores it');
+        });
+        check(file + ': at most 3 resumes per break, the cap is logged once, and the next break starts with a fresh budget', () => {
+            const s = forkResumeScope(file);
+            s.banner(true);
+            for (let i = 0; i < 6; i++) { s.twitchPause(); s.advance(200); s.video.paused = true; s.advance(700); }
+            assert.strictEqual(count(s.calls, 'wrapper.play'), 3);
+            assert.strictEqual(s.logs.filter((l) => l.includes('again after 3 resumes this break')).length, 1);
+            s.video.paused = false;
+            s.banner(false);
+            s.advance(20000);
+            s.banner(true);
+            s.twitchPause();
+            s.advance(200);
+            assert.strictEqual(count(s.calls, 'wrapper.play'), 4);
+        });
+        check(file + ': an explicit pause drops the resume intent, clears every pending timer, and nothing resumes it', () => {
+            const s = forkResumeScope(file);
+            s.banner(true);
+            s.twitchPause();
+            assert.strictEqual(s.timers.length, 2);
+            s.recordUserPause(true);
+            assert.strictEqual(s.timers.length, 0);
+            assert.strictEqual(s.state.backgroundTimersCleared, 1, 'the hidden-tab retry chain is cancelled too');
+            assert.strictEqual(s.pbs.adResumeIntent, false);
+            s.advance(5000);
+            s.banner(false);
+            for (let i = 0; i < 10; i++) { s.runAdResumeWatchdog(s.player); s.advance(600); }
+            assert.deepStrictEqual(s.calls, []);
+            assert.strictEqual(s.pbs.userPauseIntent, true);
+            assert.strictEqual(s.pbs.userPausedHadExplicitInteraction, true);
+        });
+        check(file + ': after a player reload the reload\'s own resume checks own the player for 3500ms', () => {
+            const s = forkResumeScope(file);
+            assert.strictEqual(s.AdOwnedResumeReloadStandDownMs, 3500);
+            s.banner(true);
+            s.pbs.lastReloadAt = s.clock.now;
+            s.twitchPause();
+            s.advance(700);
+            assert.deepStrictEqual(s.calls, [], 'both checks stand down inside the window');
+            assert.strictEqual(s.pbs.userPauseIntent, false, 'and the pause is still not the user\'s, so the 3000ms post-reload resume can take it');
+            assert.strictEqual(s.adOwnedResumeState.count, 0, 'a stood-down check spends none of the break\'s budget');
+            // A pause late in the window: the 650ms check lands after it and resumes.
+            s.advance(2300);
+            s.twitchPause();
+            s.advance(700);
+            assert.deepStrictEqual(s.calls, ['play:ad-owned resume 650ms', 'wrapper.play']);
+            // The break-end resume and the watchdog stand down the same way.
+            const e = forkResumeScope(file);
+            e.banner(true);
+            e.video.paused = true;
+            e.pbs.lastReloadAt = e.clock.now;
+            e.banner(false);
+            e.runAdResumeWatchdog(e.player);
+            e.advance(3499);
+            e.runAdResumeWatchdog(e.player);
+            assert.deepStrictEqual(e.calls, []);
+            e.advance(1);
+            e.runAdResumeWatchdog(e.player);
+            assert.deepStrictEqual(e.calls.slice(0, 2), ['play:post-ad resume', 'wrapper.play']);
+        });
+        check(file + ': while the skipped-reload check measures playback the resume only calls play(), never the pause/play nudge', () => {
+            const s = forkResumeScope(file);
+            assert.strictEqual(s.SkippedReloadCheckWindowMs, 4500);
+            s.banner(true);
+            s.advance(1000);// past the ad-start checks
+            s.video.paused = true;
+            s.player.wrapperNoop = true;
+            s.pbs.skippedReloadCheckUntil = s.clock.now + s.SkippedReloadCheckWindowMs;
+            s.banner(false);
+            assert.deepStrictEqual(s.calls, ['play:post-ad resume', 'wrapper.play']);
+            // Monitor ticks every 600ms; the watchdog's attempts are at least 1.5s apart, so they land
+            // 1800ms and 3600ms into the window (play only) and 5400ms in, after it (nudge allowed).
+            for (let i = 0; i < 8; i++) { s.advance(600); s.runAdResumeWatchdog(s.player); }
+            assert.strictEqual(count(s.calls, 'play:post-ad resume'), 3, s.calls.join(', '));
+            assert.strictEqual(count(s.calls, 'wrapper.pause'), 0, 'no nudge inside the 4500ms window: ' + s.calls.join(', '));
+            s.advance(600);
+            s.runAdResumeWatchdog(s.player);
+            assert.strictEqual(count(s.calls, 'wrapper.pause'), 1, 'the watchdog nudges once the check is over: ' + s.calls.join(', '));
+            assert.strictEqual(s.video.paused, false);
+        });
+        check(file + ': a hidden tab is left to the hidden-tab guard: no mid-break checks, play() only at break end, nothing with background resume off', () => {
+            const s = forkResumeScope(file);
+            s.banner(true);
+            s.state.hidden = true;
+            s.twitchPause();
+            s.advance(700);
+            assert.deepStrictEqual(s.calls, []);
+            s.player.wrapperNoop = true;
+            s.banner(false);
+            assert.deepStrictEqual(s.calls, ['play:post-ad resume', 'wrapper.play'], 'no pause/play on a hidden page');
+            const off = forkResumeScope(file, { disableBackgroundResume: true });
+            off.banner(true);
+            off.state.hidden = true;
+            off.video.paused = true;
+            off.banner(false);
+            for (let i = 0; i < 5; i++) { off.advance(600); off.runAdResumeWatchdog(off.player); }
+            assert.deepStrictEqual(off.calls, [], 'twitchAdSolutions_disableBackgroundResume keeps a hidden tab paused until focus');
+        });
+        check(file + ': the break-end resume and the watchdog are bounded: 3 attempts, 1.5s apart, inside the 15s window', () => {
+            const s = forkResumeScope(file);
+            s.banner(true);
+            s.video.paused = true;
+            const hold = s.player.play.bind(s.player);
+            s.player.play = function() { hold(); s.video.paused = true; };// Twitch re-pauses at once
+            s.banner(false);
+            assert.strictEqual(count(s.calls, 'play:post-ad resume'), 1);
+            for (let i = 0; i < 30; i++) { s.advance(600); s.runAdResumeWatchdog(s.player); }
+            assert.strictEqual(count(s.calls, 'play:post-ad resume'), 4, 'the ad-end edge plus 3 watchdog attempts');
+            assert.strictEqual(s.logs.filter((l) => l.includes('Post-break resume watchdog: player still paused after 3 resume attempts')).length, 1);
+            assert.strictEqual(s.hasPendingAdResumeIntent(), false, 'the window closes 15s after the break');
+            // A pause after the window is the user's as far as this code is concerned.
+            assert.strictEqual(s.isAdOwnedPauseContext(), false);
+        });
+        check(file + ': a pause shortly before ad detection is the ad\'s, an older one stays the user\'s, an untimed one is never touched', () => {
+            const a = forkResumeScope(file);
+            a.video.paused = true;
+            a.recordUserPause(false);
+            a.advance(3000);
+            a.banner(true);
+            assert.strictEqual(a.pbs.userPauseIntent, false);
+            assert.ok(a.logs.some((l) => l.includes('Pause 3000ms before ad detection had no user interaction — treating it as the ad transition pause')), a.logs.join(' | '));
+            a.advance(200);
+            assert.deepStrictEqual(a.calls, ['play:ad-owned resume 180ms', 'wrapper.play']);
+            assert.ok(a.logs.some((l) => l.includes('Player paused at ad start with no user interaction')));
+            const b = forkResumeScope(file);
+            b.video.paused = true;
+            b.recordUserPause(false);
+            b.advance(6000);
+            b.banner(true);
+            b.advance(1000);
+            b.banner(false);
+            assert.strictEqual(b.pbs.userPauseIntent, true);
+            assert.ok(b.logs.some((l) => l.includes('older than the 5000ms ad-transition window')));
+            assert.deepStrictEqual(b.calls, []);
+            // The hidden-tab strike cap sets the intent with no time of its own.
+            const c = forkResumeScope(file);
+            c.video.paused = true;
+            c.pbs.userPauseIntent = true;
+            c.banner(true);
+            c.advance(1000);
+            assert.strictEqual(c.pbs.userPauseIntent, true);
+            assert.deepStrictEqual(c.logs, []);
+            assert.deepStrictEqual(c.calls, []);
+            // An explicit pause is never reclassified, however recent.
+            const d = forkResumeScope(file);
+            d.video.paused = true;
+            d.recordUserPause(true);
+            d.advance(500);
+            d.banner(true);
+            assert.strictEqual(d.pbs.userPauseIntent, true);
+        });
+        check(file + ': twitchAdSolutions_disableAdOwnedResume turns every path off', () => {
+            const s = forkResumeScope(file, { disableAdOwnedResume: true });
+            s.banner(true);
+            assert.strictEqual(s.pbs.adResumeIntent, false);
+            s.twitchPause();
+            assert.strictEqual(s.timers.length, 0);
+            s.banner(false);
+            for (let i = 0; i < 5; i++) { s.advance(600); s.runAdResumeWatchdog(s.player); }
+            assert.deepStrictEqual(s.calls, []);
+            const src = read(file);
+            assert.ok(src.includes("const lsDisableAdOwnedResume = localStorage.getItem('twitchAdSolutions_disableAdOwnedResume');") && src.includes("if (lsDisableAdOwnedResume === 'true') {"));
+            assert.ok(src.includes('    if (!DisableAdOwnedResume) {\n        initPlaybackControlInteractionMonitor();\n    }'), 'opted out, not even the interaction listeners are installed');
+            const decl = new Function(extractFunction(file, 'declareOptions') + '\nconst o = {}; declareOptions(o); return o;')();
+            assert.strictEqual(decl.DisableAdOwnedResume, false, 'default on, as on the fork');
+        });
+        check(file + ': only the player\'s own controls, Space/K and media keys count as an explicit interaction', () => {
+            const s = forkResumeScope(file);
+            const key = (code, k, target) => ({ type: 'keydown', code, key: k, target: target || new s.FakeEl() });
+            const click = (target, button) => ({ type: 'pointerdown', button: button === undefined ? 0 : button, target });
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(key('Space', ' ')), true);
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(key('KeyK', 'k')), true);
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(key('KeyJ', 'j')), false);
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(key('Space', ' ', new s.FakeInput())), false, 'typing in an input');
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(key('Space', ' ', new s.FakeEl({ editable: true }))), false, 'typing in a contenteditable chat box');
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(click(new s.FakeEl({ inControl: true }))), true);
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(click(new s.FakeEl({ inControl: true }), 2)), false, 'right click');
+            const labelled = (label, inPlayer) => { const b = new s.FakeEl({ label, inPlayer }); return new s.FakeEl({ button: b }); };
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(click(labelled('Pause (space)', true))), true);
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(click(labelled('Display settings', true))), false, '"display" is not "play"');
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(click(labelled('Replay clip', true))), false);
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(click(labelled('Play', false))), false, 'a play button outside the player');
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(click(new s.FakeEl())), false);
+            assert.strictEqual(s.isLikelyPlaybackControlInteraction(null), false);
+            // The monitor: capture-phase listeners, and Twitch's media-session handlers wrapped once.
+            s.initPlaybackControlInteractionMonitor();
+            s.initPlaybackControlInteractionMonitor();
+            assert.strictEqual(s.listeners.pointerdown.length, 1);
+            assert.strictEqual(s.listeners.keydown.length, 1);
+            assert.strictEqual(s.listeners.keydown[0].capture, true);
+            assert.strictEqual(s.mediaSession.setActionHandler.maskedAs, 'setActionHandler');
+            const seen = [];
+            s.mediaSession.setActionHandler('pause', (d) => { seen.push(['pause', d]); return 'ret'; });
+            s.mediaSession.setActionHandler('seekto', null);
+            assert.strictEqual(s.mediaSession.handlers.seekto, null, 'untracked actions and null handlers pass through untouched');
+            s.banner(true);
+            assert.strictEqual(s.mediaSession.handlers.pause('details'), 'ret');
+            assert.deepStrictEqual(seen, [['pause', 'details']], 'Twitch\'s handler still runs, with its argument');
+            assert.strictEqual(s.pbs.userPauseIntent, true);
+            assert.strictEqual(s.pbs.userPausedHadExplicitInteraction, true);
+            assert.strictEqual(s.hasRecentPlaybackControlInteraction(), true);
+            s.advance(1201);
+            assert.strictEqual(s.hasRecentPlaybackControlInteraction(), false);
+            s.listeners.keydown[0].f(key('Space', ' '));
+            assert.strictEqual(s.hasRecentPlaybackControlInteraction(), true);
+        });
+        check(file + ': a resume is never issued within 1200ms of the user touching the playback controls', () => {
+            const s = forkResumeScope(file);
+            s.banner(true);
+            s.twitchPause();
+            s.advance(100);
+            s.rememberPlaybackControlInteraction();
+            s.advance(600);
+            assert.deepStrictEqual(s.calls, []);
+            assert.strictEqual(s.resumeAdOwnedPause(s.video, 'x'), false);
+        });
+        check(file + ': the pause listener asks in order: our own pause, the user\'s controls, the hidden-tab guard, the ad, then the user', () => {
+            const src = read(file);
+            const a = src.indexOf("                    video.addEventListener('pause', () => {");
+            const b = src.indexOf("                    video.addEventListener('play', () => {", a);
+            assert.ok(a > 0 && b > a);
+            const run = (st) => {
+                const out = [];
+                const handlers = {};
+                const pbs = { weJustPaused: st.weJustPaused || 0, inAdBreak: !!st.inAdBreak, userPauseIntent: false };
+                new Function('video', 'playerBufferState', 'Date', 'isDocumentHidden', 'DisableBackgroundResume', 'DisableAdOwnedResume',
+                    'scheduleBackgroundResume', 'hasRecentPlaybackControlInteraction', 'recordUserPause', 'isAdOwnedPauseContext', 'scheduleAdOwnedResume',
+                    src.slice(a, b))({ addEventListener: (t, f) => { handlers[t] = f; } }, pbs, { now: () => 50000 }, () => !!st.hidden, !!st.noBackground, !!st.optOut,
+                    () => out.push('background'), () => !!st.explicit, (e) => out.push('user:' + e), () => !!st.adContext, (c) => out.push('ad:' + c));
+                handlers.pause();
+                return out.join(',');
+            };
+            assert.strictEqual(run({ weJustPaused: 49000, explicit: true, adContext: true }), '', 'our own pause is ignored first, as before');
+            assert.strictEqual(run({ explicit: true, hidden: true, adContext: true, inAdBreak: true }), 'user:true');
+            assert.strictEqual(run({ hidden: true, adContext: true, inAdBreak: true }), 'background', 'a hidden tab keeps its own guard, break or not');
+            assert.strictEqual(run({ adContext: true, inAdBreak: true }), 'ad:during an ad break');
+            assert.strictEqual(run({ adContext: true }), 'ad:right after an ad break');
+            assert.strictEqual(run({ hidden: true, noBackground: true, adContext: true, inAdBreak: true }), 'user:false', 'background resume off: a hidden pause is the user\'s, as before');
+            assert.strictEqual(run({ adContext: true, inAdBreak: true, optOut: true }), 'user:false');
+            assert.strictEqual(run({}), 'user:false');
+        });
+        check(file + ': the fork code only ever plays: no reload, no seek, and the existing recovery is left as it was', () => {
+            const src = read(file);
+            const block = forkResumeBlock(file);
+            for (const banned of ['doTwitchPlayerTask(', 'setSrc(', 'currentTime', 'seekPastBufferGap(', "postTwitchWorkerMessage('TriggeredPlayerReload')", 'location.']) {
+                assert.ok(!block.includes(banned), 'ad-owned resume block contains ' + banned);
+            }
+            // The skipped-reload check itself is untouched; the window is noted by a listener of its own.
+            const skipped = forkBraceFrom(src, "if (e.data.key == 'EarlyReleaseReloadSkipped') {");
+            assert.ok(!/adResume|AdOwned|skippedReloadCheckUntil|recordUserPause/.test(skipped), 'fork state inside the skipped-reload check');
+            assert.ok(src.includes("if (e.data && e.data.key === 'EarlyReleaseReloadSkipped') {\n                        playerBufferState.skippedReloadCheckUntil = Date.now() + SkippedReloadCheckWindowMs;"));
+            // The edges are read before the banner handler overwrites inAdBreak.
+            const banner = forkBraceFrom(src, "if (e.data.key == 'UpdateAdBlockBanner') {");
+            const track = banner.indexOf('trackAdBreakForResume(!!e.data.hasAds);');
+            assert.ok(track > 0 && track < banner.indexOf('playerBufferState.inAdBreak = !!e.data.hasAds;'));
+            // The reload still clears the pause intent unconditionally and still owns its three resume checks.
+            const task = extractFunction(file, 'doTwitchPlayerTask');
+            assert.ok(task.includes('            playerBufferState.lastReloadAt = Date.now();'));
+            assert.ok(task.includes("            playerBufferState.userPauseIntent = false;\n            playerBufferState.loggedPauseIntent = false;"));
+            assert.ok(task.includes('        const adOwnedPaused = wasPaused && !playerBufferState.userPauseIntent && hasPendingAdResumeIntent();'));
+            assert.ok(task.includes("            if (!wasPaused || adOwnedPaused) {\n                playPlayer(player, 'reload');"));
+            assert.ok(task.includes('if (player.isPaused() && (!player.core?.paused || (adOwnedPaused && !playerBufferState.userPauseIntent))) {'));
+            // The watchdog runs every monitor tick, ahead of the loading-circle check.
+            const mon = src.indexOf('try { runAdResumeWatchdog(playerForMonitoringBuffering && playerForMonitoringBuffering.player); } catch {}');
+            assert.ok(mon > 0 && mon < src.indexOf('        if (isActivelyStrippingAds && playerForMonitoringBuffering) {'));
+        });
+    }
+    check('fork: the release pair carries none of the ad-owned pause handling', () => {
+        for (const f of VAFT.filter((x) => !x.includes('testing'))) {
+            assert.ok(!/AdOwnedResume|adResumeIntent|recordUserPause|trackAdBreakForResume/.test(read(f)), f);
+        }
+    });
+}
+
 asyncChecks.then(() => {
     // Only helpers that were ported verbatim across all four files. Byte-identity is NOT the
     // invariant for the rest: CLAUDE.md describes the pairs as "same logic, different format",
@@ -8424,6 +8827,7 @@ asyncChecks.then(() => {
     braveFixMatching();
     driftGuard();
     forkAvTrace();
+    forkAdOwnedResume();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
     process.exit(failed > 0 ? 1 : 0);
 });
