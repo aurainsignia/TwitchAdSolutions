@@ -104,6 +104,8 @@ twitch-videoad.js text/javascript
         scope.DisablePostBreakWedge = false;// Post-break video-wedge recovery (mirrors GosuDRM/TTV-AB _checkPostBreakWedge, v12.0.0). Detects "audio running, video frozen" after an ad break — playhead advancing while the decoder emits no new frames — via getVideoPlaybackQuality().totalVideoFrames, which the currentTime-based freeze checks can't see. Default on. Set twitchAdSolutions_disablePostBreakWedge=true to turn it OFF.
         scope.DisableBackgroundResume = false;// Issue #255: resume a Twitch-initiated pause while the tab is hidden (retry chain, strike-capped so a deliberate media-key pause is respected). Default on. Set twitchAdSolutions_disableBackgroundResume=true to turn it OFF.
         scope.DisableAdOwnedResume = false;// Ad-owned pause handling (testing, fork build): a no-interaction pause during a break or the 15s after it is Twitch's own ad-transition pause, not user intent. It is resumed through Twitch's player (checks 180/650ms after the pause, at most 3 resumes per break), checked at ad start and resumed at break end (watchdog-backed). Only ever calls play(): reloads and seeks stay with the existing recovery. Default on. Set twitchAdSolutions_disableAdOwnedResume=true to turn it OFF (every visible-tab pause is user intent again).
+        scope.DisableSpliceDiscontinuity = false;// Playlist splice continuity (testing, fork build): at every switch of playlist source (native → backup, one backup → another, backup → native) the segments the player was already offered are trimmed off the new playlist and the first one kept is marked with #EXT-X-DISCONTINUITY. Runs last, on the playlist the early release produced; MEDIA-SEQUENCE is only ever raised, by the number of segments removed, and never lowered again for that playlist. Default on. Set twitchAdSolutions_disableSpliceDiscontinuity=true to turn it OFF (playlists are then served exactly as upstream produces them).
+        scope.SpliceFailed = false;
         scope.AvSyncTrace = true;// A/V sync trace (testing, fork build): [AV TRACE] logs every change of the playlist source handed to the player, BLANK_MP4 substitutions and per-track SourceBuffer ranges / timestampOffset changes during an ad break and for 30s after it. Default on. Set twitchAdSolutions_avSyncTrace=false to silence it. Call avSyncMark() in the console when you notice desync.
         scope.AvTraceBlankServed = 0;
         scope.AvTraceFailed = false;
@@ -241,6 +243,15 @@ twitch-videoad.js text/javascript
             // A/V sync trace (testing, fork build) — see traceM3u8Splice
             TraceState: Object.create(null),// per media-playlist url: last returned source, seq window, seq to url/PDT
             TraceUntil: 0,// keep tracing this long after the break ends (post-break reload window)
+            // Playlist splice continuity (testing, fork build) — see alignPlaylistSplice
+            SpliceIdentity: null,// source of the last playlist handed to the player: 'native' or 'backup:<type>|<variant url>'
+            SpliceCount: 0,// source switches seen by this player session
+            SpliceMinimumTime: 0,// served edge at the last switch (PROGRAM-DATE-TIME, ms): the new source is cut there
+            SpliceLastEndTime: 0,// end of the newest segment offered to the player so far (PROGRAM-DATE-TIME, ms)
+            SplicePrefetchUrls: [],// PREFETCH hints of the last served playlist: counted as offered once they turn up timed
+            SpliceKeys: Object.create(null),// per served playlist: the switch it was cut for, its first kept MEDIA-SEQUENCE and the marked one
+            SpliceSwitchAt: 0,// request time of the poll that made the last switch (a late answer from the old source is not a switch back)
+            SpliceResetAt: 0,// last player reload: polls requested before it are not spliced
         };
     }
     // CSAI ad-request counters, keyed by type and split on whether a detected ad break was in
@@ -490,6 +501,7 @@ twitch-videoad.js text/javascript
                     ${createStreamInfo.toString()}
                     ${traceM3u8Splice.toString()}
                     ${hookAvSyncTrace.toString()}
+                    ${alignPlaylistSplice.toString()}
                     const workerString = getWasmWorkerJs('${twitchBlobUrl.replaceAll("'", "%27")}');
                     declareOptions(self);
                     ReloadPlayerAfterAd = ${ReloadPlayerAfterAd};
@@ -508,6 +520,7 @@ twitch-videoad.js text/javascript
                     SameCodecBackup = ${SameCodecBackup};
                     CapturePlaylists = ${CapturePlaylists};
                     AvSyncTrace = ${AvSyncTrace};
+                    DisableSpliceDiscontinuity = ${DisableSpliceDiscontinuity};
                     ForceAccessTokenPlayerType = ${JSON.stringify(ForceAccessTokenPlayerType)};
                     GQLDeviceID = ${GQLDeviceID ? JSON.stringify(GQLDeviceID) : null};
                     AuthorizationHeader = ${AuthorizationHeader ? JSON.stringify(AuthorizationHeader) : undefined};
@@ -562,6 +575,19 @@ twitch-videoad.js text/javascript
                             }
                         } else if (e.data.key == 'TriggeredPlayerReload') {
                             HasTriggeredPlayerReload = true;
+                            // Playlist splice continuity (fork build): the reloaded player starts from an empty
+                            // buffer, so nothing has been served to it yet. Polls it did not request are not spliced.
+                            const spliceResetAt = Date.now();
+                            for (const reloadedStreamInfo of Object.values(StreamInfos)) {
+                                reloadedStreamInfo.SpliceIdentity = null;
+                                reloadedStreamInfo.SpliceCount = 0;
+                                reloadedStreamInfo.SpliceMinimumTime = 0;
+                                reloadedStreamInfo.SpliceLastEndTime = 0;
+                                reloadedStreamInfo.SplicePrefetchUrls = [];
+                                reloadedStreamInfo.SpliceKeys = Object.create(null);
+                                reloadedStreamInfo.SpliceSwitchAt = 0;
+                                reloadedStreamInfo.SpliceResetAt = spliceResetAt;
+                            }
                         } else if (e.data.key == 'ReloadSkipped') {
                             // Main thread refused the reload (player healthy) — clear the
                             // early-reload flags so we can re-fire if the player later stalls
@@ -1097,6 +1123,283 @@ twitch-videoad.js text/javascript
         scope.__tasAvTraceSample = sample;
         setInterval(() => sample(false), 2000);
     }
+    // Playlist splice continuity (testing, fork build; twitchAdSolutions_disableSpliceDiscontinuity).
+    // A backup playlist is another playlist session: its own MEDIA-SEQUENCE numbering, its own
+    // window. Handed to the player raw at a source switch, it re-offers up to a whole window of
+    // segments the player was already given by the previous source. This runs last, on the
+    // playlist processM3U8 produced (so after the early release and the carry-over, which raise
+    // MEDIA-SEQUENCE themselves), and at every switch of source (native → backup, one backup →
+    // another, backup → native):
+    // - drops the head segments that end at or before the served edge, measured by
+    //   PROGRAM-DATE-TIME, which both sources stamp from the broadcast clock, and raises
+    //   MEDIA-SEQUENCE and TWITCH-ELAPSED-SECS by exactly what was dropped, so every remaining
+    //   segment keeps the number and stream time it already had. The header
+    //   TWITCH-LIVE-SEQUENCE is restated the way Twitch writes it for a playlist that starts at
+    //   that segment: the first segment's live number when it is a live segment and the number
+    //   is known, no line otherwise. A segment that reaches past the edge is always kept whole
+    //   (the fork cut at the nearer segment boundary): a short overlap can replay, a cut can
+    //   leave a hole in the buffer, and a hole is what freezes the picture;
+    // - marks the first segment it keeps with one #EXT-X-DISCONTINUITY, placed where Twitch puts
+    //   its own (ahead of the segment's PROGRAM-DATE-TIME), never doubled when the segment already
+    //   carries one, and gone when that segment leaves the window, as Twitch's are.
+    // The cut is sticky: later polls of the same playlist never start before it, so
+    // MEDIA-SEQUENCE cannot step back to re-offer a dropped segment (the fork's v682 cut only
+    // the first poll after a switch, and the next poll went back by the number dropped). Numbers
+    // are never invented: a served MEDIA-SEQUENCE is the source's own, raised by the count of
+    // segments removed, here and in the early release alike. Across a switch the numbering is
+    // the new source's, exactly as it is without this.
+    // Not written: #EXT-X-DISCONTINUITY-SEQUENCE. Twitch never sends that header and lets its
+    // own discontinuity tags scroll out without one, and the early release removes tags the same
+    // way, so the fork's running offset is left out rather than taught to a player that has
+    // never been shown one.
+    // Left alone: a recovery replay (its MEDIA-SEQUENCE is rewritten by stripAdSegments), a
+    // playlist this cannot parse, a poll requested before the last player reload, a late answer
+    // from the source just left, and everything before the first switch of a player session. A
+    // playlist it cannot date is marked but not trimmed. A window that lies wholly before the
+    // cut is served as it came. The window is never emptied. The all-stripped freeze (the last
+    // clean native playlist, served again) counts as native and keeps native's cut.
+    // `served` is the per-request record processM3U8 fills in: which source this poll's
+    // playlist came from. State is Splice* on streamInfo, cleared on TriggeredPlayerReload.
+    // Serialized into the worker blob — no outer-scope references.
+    function alignPlaylistSplice(url, inputText, outputText, streamInfo, served) {
+        if (!streamInfo || !served || typeof outputText !== 'string' || outputText.includes('#EXT-X-STREAM-INF')) { return outputText; }
+        const requestedAt = served.at || 0;
+        if (served.replay || requestedAt < (streamInfo.SpliceResetAt || 0)) { return outputText; }
+        const HANDOFF_TOLERANCE_MS = 50;// clock slack: a segment ending within this of the served edge was already offered
+        const BEHIND_KEEP_NEWEST_MS = 6000;// a source ending at most this far behind the served edge is cut to its newest segment
+        const isOwnTag = (line) => line.startsWith('#EXT-X-PROGRAM-DATE-TIME:') || line === '#EXT-X-DISCONTINUITY' || line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:') || line.startsWith('#EXT-X-BYTERANGE:') || line.startsWith('#EXT-X-GAP');
+        const isSegmentLine = (line) => isOwnTag(line) || line.startsWith('#EXTINF:') || line.startsWith('#EXT-X-PART:') || line.startsWith('#EXT-X-PRELOAD-HINT:') || line.startsWith('#EXT-X-TWITCH-PREFETCH');
+        const numberAfterColon = (line) => parseFloat(line.substring(line.indexOf(':') + 1));
+        // Segment timeline of a media playlist: per EXTINF its wall-clock start/end, the lines of
+        // its block (its own tags, then EXTINF, then the URI on the next line, as Twitch writes
+        // them) and whether it is a live segment. null when the playlist is not in that shape.
+        const parseTimeline = (text) => {
+            const lines = text.split(/\r?\n/);
+            const segs = [];
+            let firstSeq = null;
+            let headerLiveSeqLine = -1;
+            let inSegments = false;
+            let nextTime = NaN;
+            let explicit = false;
+            let prevUri = -1;
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+                if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+                    if (firstSeq === null) {
+                        const n = parseInt(line.substring(22), 10);
+                        if (!isNaN(n)) { firstSeq = n; }
+                    }
+                } else if (line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) {
+                    // The header's, when it comes before any segment tag; a segment's own otherwise.
+                    if (!inSegments && headerLiveSeqLine < 0) { headerLiveSeqLine = i; }
+                } else if (line === '#EXT-X-DISCONTINUITY') {
+                    inSegments = true;
+                    if (!explicit) { nextTime = NaN; }
+                } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+                    inSegments = true;
+                    nextTime = Date.parse(line.substring(25));
+                    explicit = true;
+                } else if (line.startsWith('#EXTINF:')) {
+                    inSegments = true;
+                    const secs = parseFloat(line.substring(8));
+                    const uri = lines[i + 1];
+                    if (!(secs > 0) || typeof uri !== 'string' || !uri.trim() || uri.startsWith('#')) { return null; }
+                    let start = i;
+                    while (start - 1 > prevUri && start - 1 !== headerLiveSeqLine && isOwnTag(lines[start - 1])) { start--; }
+                    segs.push({ start: start, extinf: i, url: uri.trim(), time: nextTime, end: nextTime + secs * 1000, secs: secs, explicit: explicit, live: line.includes(',live') });
+                    nextTime += secs * 1000;
+                    explicit = false;
+                    prevUri = i + 1;
+                    i++;
+                }
+            }
+            const prefetch = [];
+            for (let i = prevUri + 1; i < lines.length; i++) {
+                if (lines[i].startsWith('#EXT-X-TWITCH-PREFETCH:')) { prefetch.push(lines[i].substring(23).trim()); }
+            }
+            const timed = segs.length > 0 && segs.every((s, i) => isFinite(s.time) && (i === 0 || s.time >= segs[i - 1].time));
+            return { lines: lines, segs: segs, prefetch: prefetch, timed: timed, firstSeq: firstSeq, headerLiveSeqLine: headerLiveSeqLine };
+        };
+        // A segment the last served playlist listed as a PREFETCH hint now carries its timing:
+        // the player may have buffered it, so the served edge extends to its end.
+        const confirmPrefetch = (t) => {
+            const pending = streamInfo.SplicePrefetchUrls;
+            if (!pending || pending.length === 0) { return; }
+            for (const s of t.segs) {
+                if (isFinite(s.end) && pending.includes(s.url) && s.end > (streamInfo.SpliceLastEndTime || 0)) { streamInfo.SpliceLastEndTime = s.end; }
+            }
+        };
+        // The playlist without its first `drop` segments and with a DISCONTINUITY in front of
+        // segment `tagIndex` (-1 for none). null when that changes nothing.
+        const rebuild = (t, drop, tagIndex) => {
+            const lines = t.lines;
+            const segs = t.segs;
+            const keep = segs[drop];
+            const tagSeg = tagIndex >= 0 ? segs[tagIndex] : null;
+            let needsTag = false;
+            if (tagSeg) {
+                needsTag = true;
+                for (let i = tagSeg.start; i < tagSeg.extinf; i++) {
+                    if (lines[i] === '#EXT-X-DISCONTINUITY') { needsTag = false; }
+                }
+            }
+            if (drop === 0 && !needsTag) { return null; }
+            const out = [];
+            let headerLive = false;
+            if (drop > 0) {
+                const ownLive = (seg) => {
+                    for (let i = seg.start; i < seg.extinf; i++) {
+                        if (lines[i].startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) { return numberAfterColon(lines[i]); }
+                    }
+                    return NaN;
+                };
+                // What the header says of the first listed segment, walked forward over the dropped ones.
+                // The live number counts the broadcast's segments, which go on under an ad block: past a
+                // dropped ad segment it is unknown until a segment states its own.
+                let droppedSecs = 0;
+                let live = t.headerLiveSeqLine >= 0 ? numberAfterColon(lines[t.headerLiveSeqLine]) : NaN;
+                for (let s = 0; s < drop; s++) {
+                    droppedSecs += segs[s].secs;
+                    const own = ownLive(segs[s]);
+                    if (isFinite(own)) { live = own; }
+                    live = segs[s].live ? live + 1 : NaN;
+                }
+                const keepLive = ownLive(keep);
+                if (isFinite(keepLive)) { live = keepLive; }
+                // Twitch states the live number in the header when the first segment is a live one, and on
+                // the first live segment after an ad block otherwise. The cut playlist is laid out the same,
+                // and states no number where none is known.
+                headerLive = keep.live && isFinite(live);
+                for (let i = 0; i < segs[0].start; i++) {
+                    const l = lines[i];
+                    if (l.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+                        out.push('#EXT-X-MEDIA-SEQUENCE:' + (t.firstSeq + drop));
+                        if (headerLive && t.headerLiveSeqLine < 0) { out.push('#EXT-X-TWITCH-LIVE-SEQUENCE:' + live); }
+                    } else if (l.startsWith('#EXT-X-TWITCH-ELAPSED-SECS:')) {
+                        const elapsed = numberAfterColon(l);
+                        out.push(isFinite(elapsed) ? '#EXT-X-TWITCH-ELAPSED-SECS:' + Number((elapsed + droppedSecs).toFixed(3)) : l);
+                    } else if (i === t.headerLiveSeqLine) {
+                        if (headerLive) { out.push('#EXT-X-TWITCH-LIVE-SEQUENCE:' + live); }
+                    } else if (!isSegmentLine(l)) {
+                        out.push(l);
+                    }
+                }
+                // Playlist-level tags between the dropped segments (DATERANGE) stay; the segments' own lines go.
+                for (let i = segs[0].start; i < keep.start; i++) {
+                    if (lines[i].startsWith('#') && !isSegmentLine(lines[i])) { out.push(lines[i]); }
+                }
+            } else {
+                for (let i = 0; i < keep.start; i++) { out.push(lines[i]); }
+            }
+            // The first kept segment states its own time: it may have been reading it off a dropped one.
+            let keepHasTime = false;
+            for (let i = keep.start; i < keep.extinf; i++) {
+                if (lines[i].startsWith('#EXT-X-PROGRAM-DATE-TIME:')) { keepHasTime = true; }
+            }
+            for (let i = keep.start; i < lines.length; i++) {
+                if (needsTag && i === tagSeg.start) { out.push('#EXT-X-DISCONTINUITY'); }
+                if (drop > 0 && i === keep.extinf && !keepHasTime && isFinite(keep.time)) { out.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(keep.time).toISOString()); }
+                // Its own live number went into the header above.
+                if (headerLive && i < keep.extinf && lines[i].startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) { continue; }
+                out.push(lines[i]);
+            }
+            return out.join('\n');
+        };
+        const identity = (served.backupType && !served.snapshot) ? 'backup:' + served.backupType + '|' + (served.backupUrl || '') : 'native';
+        const key = identity === 'native' ? 'native|' + url : identity;
+        const label = (id) => (id ? id.split('|')[0] : 'none');
+        const prevIdentity = streamInfo.SpliceIdentity;
+        const changed = prevIdentity !== identity;
+        // A poll of the source just left, answered late: not a switch back.
+        if (changed && prevIdentity !== null && requestedAt < (streamInfo.SpliceSwitchAt || 0)) { return outputText; }
+        // A native poll reveals the native timeline whatever ends up being served: the segments
+        // the player prefetched from the last served native playlist carry their timing here.
+        if (prevIdentity === 'native' && typeof inputText === 'string' && inputText !== outputText) {
+            const nativeTimeline = parseTimeline(inputText);
+            if (nativeTimeline) { confirmPrefetch(nativeTimeline); }
+        }
+        const tl = parseTimeline(outputText);
+        if (!tl || tl.segs.length === 0 || tl.firstSeq === null) { return outputText; }
+        const count = tl.segs.length;
+        const firstSeq = tl.firstSeq;
+        const lastSeq = firstSeq + count - 1;
+        if (!changed) { confirmPrefetch(tl); }
+        if (!streamInfo.SpliceKeys) { streamInfo.SpliceKeys = Object.create(null); }
+        if (changed) {
+            streamInfo.SpliceIdentity = identity;
+            if (prevIdentity !== null) {
+                streamInfo.SpliceCount = (streamInfo.SpliceCount || 0) + 1;
+                streamInfo.SpliceMinimumTime = streamInfo.SpliceLastEndTime || 0;
+                streamInfo.SpliceSwitchAt = requestedAt;
+            }
+        }
+        const epoch = streamInfo.SpliceCount || 0;
+        let state = streamInfo.SpliceKeys[key];
+        let logLine = null;
+        if (!state || state.epoch !== epoch) {
+            // This playlist's first poll since the switch: find where it meets the served edge.
+            const previousFloor = state ? state.floorSeq : -1;
+            let retained = 0;
+            let tag = false;
+            let deltaMs = null;
+            let note = '';
+            if (epoch > 0) {
+                const floor = streamInfo.SpliceMinimumTime || 0;
+                if (!(floor > 0) || !tl.timed) {
+                    tag = changed;
+                    note = floor > 0 ? ', segments carry no usable PROGRAM-DATE-TIME — overlap not trimmed' : ', no served edge on record — overlap not trimmed';
+                } else {
+                    let found = -1;
+                    for (let i = 0; i < count; i++) {
+                        const s = tl.segs[i];
+                        if (s.end > floor + HANDOFF_TOLERANCE_MS) { found = i; break; }
+                    }
+                    const newest = tl.segs[count - 1];
+                    if (found >= 0) {
+                        retained = found;
+                        deltaMs = Math.round(tl.segs[found].time - floor);
+                        // Another playlist of the same source, first seen after the edge has left its window, needs no mark.
+                        tag = changed || found > 0 || tl.segs[0].time <= floor + HANDOFF_TOLERANCE_MS;
+                    } else if (floor - newest.end <= BEHIND_KEEP_NEWEST_MS) {
+                        retained = count - 1;
+                        deltaMs = Math.round(newest.time - floor);
+                        tag = true;
+                        note = ', the new source has nothing past the served edge yet (its newest segment ends ' + Math.round(floor - newest.end) + 'ms before it) — kept that segment only';
+                    } else {
+                        tag = changed;
+                        note = ', the new source ends ' + Math.round(floor - newest.end) + 'ms behind the served edge — served untrimmed (expect a replay)';
+                    }
+                }
+            }
+            let boundarySeq = firstSeq + retained;
+            // Never before a cut already made in this playlist.
+            if (previousFloor > boundarySeq && previousFloor <= lastSeq) { boundarySeq = previousFloor; }
+            state = { epoch: epoch, floorSeq: epoch > 0 ? boundarySeq : previousFloor, tagSeq: tag ? boundarySeq : -1 };
+            const known = Object.keys(streamInfo.SpliceKeys);
+            if (known.length >= 32 && !(key in streamInfo.SpliceKeys)) { delete streamInfo.SpliceKeys[known[0]]; }
+            streamInfo.SpliceKeys[key] = state;
+            if (epoch > 0 && (changed || tag || boundarySeq > firstSeq)) {
+                logLine = '[AD DEBUG] Playlist splice #' + epoch + ' ' + (changed ? label(prevIdentity) + ' → ' + label(identity) : label(identity) + ' (another playlist of the same source)')
+                    + ': skipped ' + Math.max(0, boundarySeq - firstSeq) + ' already-served segment(s)'
+                    + (deltaMs === null ? '' : ' (new source picks up ' + (deltaMs >= 0 ? '+' : '') + deltaMs + 'ms from the served edge)')
+                    + (tag ? ', DISCONTINUITY before seq ' + boundarySeq : ', no DISCONTINUITY')
+                    + ' (window ' + Math.max(firstSeq, boundarySeq) + '-' + lastSeq + ', ' + ((streamInfo.Urls && streamInfo.Urls[url] && streamInfo.Urls[url].Resolution) || '?') + ')' + note;
+            }
+        }
+        // A window wholly before the cut (the source went back): nothing of it can be kept.
+        if (state.floorSeq > lastSeq) { return outputText; }
+        const drop = Math.max(0, state.floorSeq - firstSeq);
+        const tagIndex = (state.tagSeq >= firstSeq + drop && state.tagSeq <= lastSeq) ? state.tagSeq - firstSeq : -1;
+        const rebuilt = rebuild(tl, drop, tagIndex);
+        let offeredEnd = 0;
+        for (const s of tl.segs) {
+            if (isFinite(s.end) && s.end > offeredEnd) { offeredEnd = s.end; }
+        }
+        if (offeredEnd > (streamInfo.SpliceLastEndTime || 0)) { streamInfo.SpliceLastEndTime = offeredEnd; }
+        streamInfo.SplicePrefetchUrls = tl.prefetch;
+        if (logLine) { console.log(logLine); }
+        return rebuilt === null ? outputText : rebuilt;
+    }
     // Hook fetch() in the worker scope to intercept m3u8 playlist requests and ad segments
     function hookWorkerFetch() {
         console.log('[AD DEBUG] hookWorkerFetch (vaft)');
@@ -1140,14 +1443,26 @@ twitch-videoad.js text/javascript
                 }
                 url = url.trimEnd();
                 if (url.endsWith('m3u8')) {
+                    const playlistRequestedAt = Date.now();// fork build: when the player asked for this playlist; alignPlaylistSplice orders overlapping polls by it
                     return new Promise(function(resolve, reject) {
                         const processAfter = async function(response) {
                             if (response.status === 200) {
                                 const rawText = await response.text();
                                 // Where this poll's playlist came from. Filled in by processM3U8 for this request:
                                 // polls overlap, so it cannot be read back from shared stream state afterwards.
-                                const served = { kind: 'native' };
-                                const processedText = removeClientSideAdSlotMarkers(await processM3U8(url, rawText, realFetch, served));
+                                const served = { kind: 'native', at: playlistRequestedAt, backupType: null, backupUrl: null, snapshot: false, replay: false };
+                                let processedText = removeClientSideAdSlotMarkers(await processM3U8(url, rawText, realFetch, served));
+                                if (!DisableSpliceDiscontinuity && !SpliceFailed) {
+                                    // Last, on the playlist as it is about to be served: see alignPlaylistSplice. A failure
+                                    // is reported once and turns it off for this worker; the playlist then goes out as
+                                    // processM3U8 produced it, which is what upstream serves.
+                                    try {
+                                        processedText = alignPlaylistSplice(url, rawText, processedText, StreamInfosByUrl[url], served);
+                                    } catch (err) {
+                                        SpliceFailed = true;
+                                        console.log('[AD DEBUG] Playlist splice FAILED — ' + (err && err.message ? err.message : err) + ' (splice continuity is off for this session; playlists are served as upstream produces them)');
+                                    }
+                                }
                                 if (AvSyncTrace) {
                                     try {
                                         traceM3u8Splice(url, processedText, StreamInfosByUrl[url], served.kind);
@@ -1854,7 +2169,7 @@ twitch-videoad.js text/javascript
             if (streamInfo.LastCleanNativeM3U8 && snapshotAge <= 1500 && !recentReloadReentry && !hasAdTags(streamInfo.LastCleanNativeM3U8)) {
                 console.log('[AD DEBUG] All segments stripped — reusing last clean native playlist (' + snapshotAge + 'ms old)');
                 streamInfo.IsStrippingAdSegments = hasStrippedAdSegments;
-                if (served) { served.kind = 'native-snapshot(during ' + served.kind + ')'; }
+                if (served) { served.kind = 'native-snapshot(during ' + served.kind + ')'; served.snapshot = true; }
                 return streamInfo.LastCleanNativeM3U8;
             }
             // Fallback: per-segment recovery cache (existing behavior)
@@ -1872,7 +2187,7 @@ twitch-videoad.js text/javascript
             }
             if (streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0) {
                 console.log('[AD DEBUG] All segments stripped — restoring ' + streamInfo.RecoverySegments.length + ' recovery segments');
-                if (served) { served.kind = 'recovery-replay(' + served.kind + ')'; }
+                if (served) { served.kind = 'recovery-replay(' + served.kind + ')'; served.replay = true; }
                 if (streamInfo.RecoveryStartSeq !== undefined) {
                     for (let j = 0; j < lines.length; j++) {
                         if (lines[j].startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
@@ -2662,6 +2977,7 @@ twitch-videoad.js text/javascript
             }
             const backupSearchStart = Date.now();
             const backupVariantByType = {};// diag: the variant each backup type offered this search, for the commit log
+            const backupUrlByType = {};// fork build: the variant url each backup type's playlist was fetched from this search (alignPlaylistSplice tells served playlists apart by it)
             let backupColdTokenFetches = 0;// diag: cold-cache token round-trips this backup search (0 = warm — encodings cache hit)
             let backupPlayerType = null;
             let backupM3u8 = null;
@@ -2873,6 +3189,7 @@ twitch-videoad.js text/javascript
                             if (streamM3u8Response.status == 200) {
                                 const m3u8Text = absolutizePlaylistUris(await streamM3u8Response.text(), streamM3u8Url);
                                 if (m3u8Text) {
+                                    backupUrlByType[playerType] = streamM3u8Url;
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
                                     }
@@ -2959,6 +3276,7 @@ twitch-videoad.js text/javascript
                 textStr = backupM3u8;
                 streamInfo.LastCommittedBackupPlayerType = backupPlayerType;
                 if (served) { served.kind = 'backup:' + backupPlayerType; }
+                if (served) { served.backupType = backupPlayerType; served.backupUrl = backupUrlByType[backupPlayerType] || null; }
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
                     streamInfo.ActiveBackupPlayerType = backupPlayerType;
                     // Auto-pin source-quality backup types (embed, site, popout) to skip failed types on next break.
@@ -5712,6 +6030,11 @@ twitch-videoad.js text/javascript
         if (lsDisableAdOwnedResume === 'true') {
             DisableAdOwnedResume = true;
             console.log('[AD DEBUG] Ad-owned pause handling DISABLED via localStorage — every visible-tab pause is treated as user intent again; a player Twitch pauses during a break stays paused until a reload or until you toggle it (A/B isolation)');
+        }
+        const lsDisableSpliceDiscontinuity = localStorage.getItem('twitchAdSolutions_disableSpliceDiscontinuity');
+        if (lsDisableSpliceDiscontinuity === 'true') {
+            DisableSpliceDiscontinuity = true;
+            console.log('[AD DEBUG] Playlist splice continuity DISABLED via localStorage — at a source switch the playlist is handed to the player exactly as upstream produces it (A/B isolation)');
         }
         const lsAvSyncTrace = localStorage.getItem('twitchAdSolutions_avSyncTrace');
         if (lsAvSyncTrace === 'false') {

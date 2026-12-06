@@ -1105,6 +1105,8 @@ const asyncChecks = (async () => {
             // Fork build (testing pair only): the playlist site also traces the served playlist.
             // Unused names are harmless to the other files, which never read them.
             AvSyncTrace: true, AvTraceFailed: false, StreamInfosByUrl: {}, traceM3u8Splice: () => {},
+            // ... and runs the splice on it first (alignPlaylistSplice), which may replace it.
+            DisableSpliceDiscontinuity: false, SpliceFailed: false, alignPlaylistSplice: (u, raw, text) => text,
         }, over || {});
         const failLines = (logs) => logs.filter((l) => l.includes('Playlist processing failed')).length;
         const results = [];
@@ -1173,6 +1175,30 @@ const asyncChecks = (async () => {
                 let calls = 0;
                 await settle(hooked(file, env(logs, { AvSyncTrace: false, processM3U8: async () => 'PROCESSED', traceM3u8Splice: () => { calls++; } }))('https://x/v/a.m3u8'));
                 r.offCalls = calls;
+                // The splice: runs on what processM3U8 returned, with the raw playlist, the stream
+                // state and this request's source record; what it returns is traced and served.
+                const spliceSeen = [], spliceTraced = [];
+                const si = { marker: 'stream' };
+                const before = Date.now();
+                logs = [];
+                const so = await settle(hooked(file, env(logs, { StreamInfosByUrl: { 'https://x/v/a.m3u8': si },
+                    processM3U8: async (u, t, f, served) => { served.backupType = 'embed'; served.backupUrl = 'https://b/v.m3u8'; return 'PROCESSED'; },
+                    alignPlaylistSplice: (u, raw, text, streamInfo, served) => { spliceSeen.push([u, raw, text, streamInfo, Object.assign({}, served)]); return 'SPLICED'; },
+                    traceM3u8Splice: (u, text) => { spliceTraced.push(text); } }))('https://x/v/a.m3u8'));
+                r.spliceSeen = spliceSeen; r.spliceTraced = spliceTraced; r.spliceSi = si; r.spliceBefore = before; r.spliceAfter = Date.now();
+                r.spliceOutcome = so === 'HANG' ? 'HANG' : so.rejected ? 'REJECTED' : await so.text();
+                logs = [];
+                let spliceCalls = 0;
+                const sx = hooked(file, env(logs, { processM3U8: async () => 'PROCESSED', alignPlaylistSplice: () => { spliceCalls++; throw new Error('splice broke'); } }));
+                const spliceOuts = [];
+                for (let i = 0; i < 3; i++) { const o = await settle(sx('https://x/v/a.m3u8')); spliceOuts.push(o === 'HANG' ? 'HANG' : o.rejected ? 'REJECTED' : await o.text()); }
+                r.spliceThrowOuts = spliceOuts; r.spliceThrowCalls = spliceCalls;
+                r.spliceThrowLogs = logs.filter((l) => l.includes('Playlist splice FAILED')).length;
+                r.spliceFailLogs = failLines(logs);
+                let offSpliceCalls = 0;
+                const off = await settle(hooked(file, env([], { DisableSpliceDiscontinuity: true, processM3U8: async () => 'PROCESSED', alignPlaylistSplice: () => { offSpliceCalls++; return 'SPLICED'; } }))('https://x/v/a.m3u8'));
+                r.spliceOffCalls = offSpliceCalls;
+                r.spliceOffOutcome = off === 'HANG' ? 'HANG' : off.rejected ? 'REJECTED' : await off.text();
             } catch (err) { r.error = err; }
             traceResults.push(r);
         }
@@ -1190,6 +1216,28 @@ const asyncChecks = (async () => {
             });
             check(r.file + ': with twitchAdSolutions_avSyncTrace off the playlist site does not trace', () => {
                 assert.strictEqual(r.offCalls, 0);
+            });
+            check(r.file + ': the splice runs on the processed playlist with this request\'s source record, and its result is what is traced and served', () => {
+                assert.ok(!r.error, 'harness error: ' + (r.error && r.error.message));
+                assert.strictEqual(r.spliceSeen.length, 1);
+                const [u, raw, text, streamInfo, served] = r.spliceSeen[0];
+                assert.deepStrictEqual([u, raw, text], ['https://x/v/a.m3u8', RAW, 'PROCESSED']);
+                assert.strictEqual(streamInfo, r.spliceSi, 'not handed the stream state of this playlist url');
+                assert.deepStrictEqual({ kind: served.kind, backupType: served.backupType, backupUrl: served.backupUrl, snapshot: served.snapshot, replay: served.replay },
+                    { kind: 'native', backupType: 'embed', backupUrl: 'https://b/v.m3u8', snapshot: false, replay: false });
+                assert.ok(served.at >= r.spliceBefore && served.at <= r.spliceAfter, 'served.at must be the time the playlist was requested');
+                assert.deepStrictEqual(r.spliceTraced, ['SPLICED'], 'the trace must see the playlist as served');
+                assert.strictEqual(r.spliceOutcome, 'SPLICED');
+            });
+            check(r.file + ': a splice that throws is reported once, turned off, and the processed playlist is served', () => {
+                assert.deepStrictEqual(r.spliceThrowOuts, ['PROCESSED', 'PROCESSED', 'PROCESSED']);
+                assert.strictEqual(r.spliceThrowCalls, 1, 'a failed splice must not be tried again in this worker');
+                assert.strictEqual(r.spliceThrowLogs, 1);
+                assert.strictEqual(r.spliceFailLogs, 0, 'a splice failure must not be reported as a playlist processing failure');
+            });
+            check(r.file + ': with twitchAdSolutions_disableSpliceDiscontinuity the playlist site serves what processM3U8 returned', () => {
+                assert.strictEqual(r.spliceOffCalls, 0);
+                assert.strictEqual(r.spliceOffOutcome, 'PROCESSED');
             });
         }
 
@@ -8744,6 +8792,510 @@ function forkAdOwnedResume() {
     });
 }
 
+// Playlist splice continuity. alignPlaylistSplice is the last thing to touch a playlist, after the
+// early release and its carry-over, and all three rewrite MEDIA-SEQUENCE. What these pin is the
+// arithmetic they share: a served MEDIA-SEQUENCE is the source's own number raised by the count of
+// segments removed, a playlist that was cut never starts before its cut again, and one
+// DISCONTINUITY marks each switch of source. The captures hold the primary playlist only, so the
+// backup is synthetic: a clean session with its own numbering and URLs on the same broadcast clock.
+function forkSpliceContinuity() {
+    console.log('\n--- fork: playlist splice continuity ---');
+    const fs = require('fs'), path = require('path');
+    const fixtures = fs.readdirSync(path.join(__dirname, 'fixtures')).filter((n) => n.endsWith('.json'));
+    const NATIVE_URL = 'https://native.invalid/v1/playlist/1080.m3u8';
+    const BACKUP_URL = 'https://backup.invalid/v1/playlist/720.m3u8';
+    const T0 = Date.parse('2026-12-02T06:00:00.000Z');
+    const seqOf = (t) => Number((t.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1]);
+    const tagNum = (t, tag) => Number((t.match(new RegExp('#' + tag + ':([0-9.]+)')) || [])[1]);
+    const headerOf = (t) => {
+        const out = [];
+        for (const l of t.split('\n')) {
+            if (l.startsWith('#EXTINF') || l === '#EXT-X-DISCONTINUITY' || l.startsWith('#EXT-X-PROGRAM-DATE-TIME')) { break; }
+            out.push(l);
+        }
+        return out;
+    };
+    const headerLive = (t) => { const l = headerOf(t).filter((x) => x.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')); return l.length ? Number(l[0].slice(28)) : NaN; };
+    // Segments as a player reads them: number, url, wall-clock span, and the DISCONTINUITY tags ahead of each.
+    const segsOf = (text) => {
+        const lines = text.split('\n');
+        const out = [];
+        let n = seqOf(text), pdt = NaN, disc = 0;
+        for (let i = 0; i < lines.length; i++) {
+            const l = lines[i];
+            if (l === '#EXT-X-DISCONTINUITY') { disc++; }
+            else if (l.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) { pdt = Date.parse(l.slice(25)); }
+            else if (l.startsWith('#EXTINF:')) {
+                const dur = parseFloat(l.slice(8)) * 1000;
+                out.push({ seq: n++, url: lines[i + 1].trim(), time: pdt, end: pdt + dur, live: l.includes(',live'), disc });
+                pdt += dur; disc = 0;
+            }
+        }
+        return out;
+    };
+    const edgeOf = (text) => segsOf(text).reduce((m, s) => (s.end > m ? s.end : m), 0);
+    // A playlist of 2s segments. o.first is the first segment's MEDIA-SEQUENCE, o.startMs its time.
+    const PL = (o) => {
+        const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + o.first];
+        if (o.liveSeq !== undefined) { lines.push('#EXT-X-TWITCH-LIVE-SEQUENCE:' + o.liveSeq); }
+        if (o.elapsed !== undefined) { lines.push('#EXT-X-TWITCH-ELAPSED-SECS:' + o.elapsed.toFixed(3)); }
+        lines.push('#EXT-X-DATERANGE:ID="source-1",CLASS="twitch-stream-source",START-DATE="2026-12-02T05:00:00.000Z",END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="live"');
+        for (let i = 0; i < o.count; i++) {
+            const t = o.times ? o.times[i] : o.startMs + i * 2000;
+            if (o.discAt === i) { lines.push('#EXT-X-DISCONTINUITY'); }
+            if (!o.noPdt) { lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(t).toISOString()); }
+            lines.push('#EXTINF:2.000,live', 'https://' + (o.host || 'n.invalid') + '/seg/' + (o.first + i) + '.ts');
+        }
+        for (let k = 0; k < (o.prefetch || 0); k++) { lines.push('#EXT-X-TWITCH-PREFETCH:https://' + (o.host || 'n.invalid') + '/seg/' + (o.first + o.count + k) + '.ts'); }
+        return lines.join('\n') + '\n';
+    };
+    // Native segment n starts at T0 + (n - 100) * 2s; backup segment b at T0 + (b - 40) * 2s.
+    const native = (first, count, o) => PL(Object.assign({ first, count, startMs: T0 + (first - 100) * 2000, host: 'n.invalid' }, o || {}));
+    const backup = (first, count, o) => PL(Object.assign({ first, count, startMs: T0 + (first - 40) * 2000, host: 'b.invalid' }, o || {}));
+    const ctx = (file) => {
+        const logs = [];
+        const align = new Function('console', extractFunction(file, 'alignPlaylistSplice') + '\nreturn alignPlaylistSplice;')({ log: (m) => logs.push(String(m)) });
+        const si = workerScope(file).streamInfo();
+        let clock = 1000;
+        const req = (o) => Object.assign({ kind: 'native', at: (clock += 2000), backupType: null, backupUrl: null, snapshot: false, replay: false }, o || {});
+        const viaNative = (text, raw, o) => align(NATIVE_URL, raw || text, text, si, req(o));
+        const viaBackup = (text, raw, o) => align(NATIVE_URL, raw || native(100, 15), text, si, req(Object.assign({ backupType: 'embed', backupUrl: BACKUP_URL }, o || {})));
+        // Back to a stream that has served nothing, as the worker leaves it after a player reload.
+        const reset = () => {
+            si.SpliceIdentity = null; si.SpliceCount = 0; si.SpliceMinimumTime = 0; si.SpliceLastEndTime = 0;
+            si.SplicePrefetchUrls = []; si.SpliceKeys = Object.create(null); si.SpliceSwitchAt = 0; si.SpliceResetAt = 0;
+            logs.length = 0;
+        };
+        return { align, logs, si, req, viaNative, viaBackup, reset };
+    };
+    const tags = (t) => segsOf(t).filter((s) => s.disc > 0).map((s) => s.seq);
+    const stateOf = (si) => JSON.stringify([si.SpliceIdentity, si.SpliceCount, si.SpliceMinimumTime, si.SpliceLastEndTime, si.SplicePrefetchUrls, si.SpliceKeys, si.SpliceSwitchAt]);
+
+    // What processM3U8 hands the fetch hook over a capture, for the choice of source that matters
+    // here: an ad poll is answered with the backup, a clean poll inside the break with the primary
+    // through the early release, and after the break the carry-over keeps a released playlist
+    // released until Twitch releases it itself. The early release and the live-marker check are the
+    // file's own; the splice then runs on the result, as the fetch hook runs it.
+    const upstream = (file) => new Function('postMessage', 'console', 'AdSegmentCache', 'EarlyReleaseMinLive',
+        ['getDeclaredAdWindow', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'earlyReleasePlaylist', 'applyEarlyAdRelease'].map((n) => extractFunction(file, n)).join('\n')
+        + '\nreturn { getLiveMarkerAdOver, earlyReleasePlaylist, applyEarlyAdRelease };')(() => {}, { log() {} }, new Map(), 2);
+    // The clean backup session for a capture: 2s segments `gridMs` off the primary's grid, numbered
+    // from its own origin, a 15-segment window ending `lagMs` behind the primary's edge, two hints.
+    const backupFor = (polls, gridMs, lagMs) => {
+        const first = segsOf(polls[0])[0];
+        const origin = first.time - 200000 + gridMs;
+        const num = (t) => Math.round((t - origin) / 2000);
+        return (edgeMs) => {
+            const lastStart = Math.floor((edgeMs - lagMs - origin) / 2000) * 2000 + origin - 2000;
+            const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + num(lastStart - 28000), '#EXT-X-TWITCH-LIVE-SEQUENCE:' + num(lastStart - 28000),
+                '#EXT-X-TWITCH-ELAPSED-SECS:' + ((lastStart - 28000 - origin) / 1000).toFixed(3),
+                '#EXT-X-DATERANGE:ID="source-9",CLASS="twitch-stream-source",START-DATE="' + new Date(origin).toISOString() + '",END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="live"'];
+            for (let t = lastStart - 28000; t <= lastStart; t += 2000) {
+                lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(t).toISOString(), '#EXTINF:2.000,live', 'https://backup.invalid/v1/segment/B' + num(t) + '.ts');
+            }
+            for (let k = 1; k <= 2; k++) { lines.push('#EXT-X-TWITCH-PREFETCH:https://backup.invalid/v1/segment/B' + num(lastStart + k * 2000) + '.ts'); }
+            return lines.join('\n') + '\n';
+        };
+    };
+    const drive = (file, polls, gridMs, lagMs) => {
+        const up = upstream(file);
+        const c = ctx(file);
+        const makeBackup = backupFor(polls, gridMs, lagMs);
+        const state = { EarlyReleasedSources: new Set(), EarlyReleaseCarryOver: false };
+        let showing = false, clean = 0;
+        const rows = [];
+        for (const raw of polls) {
+            const haveAds = raw.includes('twitch-stitched-ad') && !up.getLiveMarkerAdOver(raw, 2).over;
+            let off = raw, src = 'native', served = c.req();
+            if (haveAds) {
+                showing = true; clean = 0;
+                off = makeBackup(edgeOf(raw)); src = 'backup';
+                served = c.req({ backupType: 'embed', backupUrl: BACKUP_URL });
+            } else if (showing) {
+                off = up.applyEarlyAdRelease(raw, state, 'main');
+                if (++clean >= 3) { showing = false; state.EarlyReleaseCarryOver = state.EarlyReleasedSources.has('main'); state.EarlyReleasedSources.clear(); }
+            } else if (state.EarlyReleaseCarryOver) {
+                const carried = up.earlyReleasePlaylist(raw, 1);
+                if (carried) { off = carried.text; } else { state.EarlyReleaseCarryOver = false; }
+            }
+            rows.push({ src, raw, off, on: c.align(NATIVE_URL, raw, off, c.si, served) });
+        }
+        return { rows, logs: c.logs, si: c.si };
+    };
+
+    for (const file of FORK_FILES) {
+        check(file + ': native → backup → native over every capture: MEDIA-SEQUENCE never goes back, and one DISCONTINUITY per switch', () => {
+            let switches = 0, trimmedPolls = 0, droppedSegments = 0, runs = 0, releasedThenCut = 0, truthChecked = 0, marksInserted = 0;
+            for (const name of fixtures) {
+                const polls = mainSessionPolls(require('./fixtures/' + name).mediaPolls);
+                // What Twitch numbers each primary segment once it has released the ad block itself.
+                const lastMarked = polls.map((t) => t.includes('twitch-stitched-ad')).lastIndexOf(true);
+                const truth = new Map();
+                for (const p of polls.slice(lastMarked + 1)) { for (const s of segsOf(p)) { truth.set(s.url, s.seq); } }
+                for (const [gridMs, lagMs] of [[0, 0], [700, 0], [300, 3000], [1300, 9000], [0, -4000]]) {
+                    const where = name + ' (backup grid +' + gridMs + 'ms, ' + lagMs + 'ms behind): ';
+                    const { rows, logs } = drive(file, polls, gridMs, lagMs);
+                    runs++;
+                    const prev = {}, numberOf = new Map(), opened = new Set();
+                    let runSwitches = 0, last = null;
+                    rows.forEach((r, i) => {
+                        const at = where + 'poll ' + i + ' (' + r.src + '): ';
+                        const off = segsOf(r.off), on = segsOf(r.on);
+                        const switched = last !== null && last !== r.src;
+                        if (switched) { runSwitches++; }
+                        last = r.src;
+                        assert.ok(on.length >= 1, at + 'the playlist was emptied');
+                        assert.ok(seqOf(r.on) >= seqOf(r.off), at + 'the splice lowered MEDIA-SEQUENCE ' + seqOf(r.off) + ' -> ' + seqOf(r.on));
+                        // The first playlist of the new source opens on exactly one DISCONTINUITY, the splice's or Twitch's own.
+                        if (switched) { assert.strictEqual(on[0].disc, 1, at + on[0].disc + ' DISCONTINUITY tags ahead of the first segment after a switch'); opened.add(r.src + ' ' + on[0].url); }
+                        // Only steps the capture itself does not make (midroll-pageopen has one poll recorded out of order).
+                        const p = prev[r.src];
+                        if (p && seqOf(r.off) >= p.off) { assert.ok(seqOf(r.on) >= p.on, at + 'MEDIA-SEQUENCE went back ' + p.on + ' -> ' + seqOf(r.on)); }
+                        prev[r.src] = { off: seqOf(r.off), on: seqOf(r.on) };
+                        // What is served is the tail of what upstream produced, every segment on the number it had.
+                        assert.deepStrictEqual(on.map((s) => s.seq + ' ' + s.url), off.slice(off.length - on.length).map((s) => s.seq + ' ' + s.url), at + 'not the tail of the unspliced playlist');
+                        // The primary's segments are on the primary's own numbers, whatever the early release, its
+                        // carry-over and the splice each dropped ahead of them: the cuts add up, none is counted twice.
+                        const own = r.src === 'native' ? new Map(segsOf(r.raw).map((x) => [x.url, x.seq])) : null;
+                        let inserted = 0;
+                        on.forEach((s, k) => {
+                            if (own) { assert.strictEqual(s.seq, own.get(s.url), at + s.url + ' is not on its own number in the playlist Twitch sent'); }
+                            const o = off[off.length - on.length + k];
+                            if (numberOf.has(s.url)) { assert.strictEqual(s.seq, numberOf.get(s.url), at + s.url + ' changed number between polls'); }
+                            numberOf.set(s.url, s.seq);
+                            assert.ok(s.disc === o.disc || s.disc === o.disc + 1, at + 'a DISCONTINUITY was removed or doubled');
+                            if (s.disc > o.disc) { inserted++; assert.ok(k === 0 && opened.has(r.src + ' ' + s.url), at + 'a mark on a segment that did not open a switch'); }
+                            if (r.src === 'native' && truth.has(s.url)) { truthChecked++; assert.strictEqual(s.seq, truth.get(s.url), at + s.url + ' is not on the number Twitch gives it'); }
+                        });
+                        assert.ok(inserted <= 1, at + inserted + ' marks in one playlist');
+                        marksInserted += inserted;
+                        assert.ok(!r.on.includes('#EXT-X-DISCONTINUITY-SEQUENCE'), at + 'DISCONTINUITY-SEQUENCE is never written');
+                        if (on.length < off.length) {
+                            trimmedPolls++; droppedSegments += off.length - on.length;
+                            if (r.src === 'native' && seqOf(r.off) > seqOf(r.raw)) { releasedThenCut++; }
+                        } else if (r.on !== r.off) {
+                            assert.strictEqual(r.on.split('\n').filter((l) => l !== '#EXT-X-DISCONTINUITY').join('\n'), r.off.split('\n').filter((l) => l !== '#EXT-X-DISCONTINUITY').join('\n'), at + 'an untrimmed playlist differs by more than the mark');
+                        }
+                    });
+                    assert.strictEqual(opened.size, runSwitches, where + runSwitches + ' switches, ' + opened.size + ' marked segments');
+                    assert.strictEqual(logs.filter((l) => l.includes('Playlist splice #')).length, runSwitches, where + 'one log line per switch');
+                    switches += runSwitches;
+                }
+            }
+            // Floors, so this cannot pass by never switching or never cutting.
+            assert.ok(runs === fixtures.length * 5 && switches >= 90 && marksInserted >= 800, runs + ' runs, ' + switches + ' switches, ' + marksInserted + ' marked playlists');
+            assert.ok(trimmedPolls >= 400 && droppedSegments >= 2500, trimmedPolls + ' polls cut, ' + droppedSegments + ' segments dropped');
+            assert.ok(releasedThenCut >= 80 && truthChecked >= 5000, releasedThenCut + ' polls cut after an early release, ' + truthChecked + ' primary segments checked against Twitch');
+        });
+        check(file + ': the cut is sticky -- the poll after a switch does not go back by what was dropped (the fork\'s v682 did)', () => {
+            const c = ctx(file);
+            assert.strictEqual(c.viaNative(native(100, 15)), native(100, 15), 'before any switch a playlist is served as it came');
+            // The backup's window overlaps the last 20s the primary offered: 45-54 end by the served edge.
+            const b1 = c.viaBackup(backup(45, 15));
+            assert.deepStrictEqual([seqOf(b1), segsOf(b1).length, tags(b1)], [55, 5, [55]]);
+            // One poll later upstream's window starts at 46. Served from 55 again, not from 46.
+            const b2 = c.viaBackup(backup(46, 15));
+            assert.deepStrictEqual([seqOf(b2), segsOf(b2).length, tags(b2)], [55, 6, [55]]);
+            const b3 = c.viaBackup(backup(55, 15));
+            assert.deepStrictEqual([seqOf(b3), tags(b3)], [55, [55]], 'the mark stays on its segment while it is listed');
+            // Once the window has moved past the cut the playlist goes out untouched, the same string.
+            const quiet = backup(56, 15);
+            assert.strictEqual(c.viaBackup(quiet), quiet);
+            // Back to the primary: the backup's edge is T0+62s, so primary segments up to 130 are gone.
+            const n1 = c.viaNative(native(118, 15));
+            assert.deepStrictEqual([seqOf(n1), segsOf(n1).length, tags(n1)], [131, 2, [131]]);
+            const n2 = c.viaNative(native(119, 15));
+            assert.deepStrictEqual([seqOf(n2), segsOf(n2).length, tags(n2)], [131, 3, [131]]);
+            assert.strictEqual(c.viaNative(native(132, 15)), native(132, 15));
+            assert.strictEqual(c.si.SpliceCount, 2);
+            assert.deepStrictEqual(c.logs.map((l) => l.replace(/ \(window.*$/, '')), [
+                '[AD DEBUG] Playlist splice #1 native → backup:embed: skipped 10 already-served segment(s) (new source picks up +0ms from the served edge), DISCONTINUITY before seq 55',
+                '[AD DEBUG] Playlist splice #2 backup:embed → native: skipped 13 already-served segment(s) (new source picks up +0ms from the served edge), DISCONTINUITY before seq 131']);
+        });
+        check(file + ': a cut raises MEDIA-SEQUENCE, TWITCH-LIVE-SEQUENCE and TWITCH-ELAPSED-SECS by what was dropped, and keeps everything else', () => {
+            const c = ctx(file);
+            c.viaNative(native(100, 15));
+            const input = backup(45, 15, { liveSeq: 9045, elapsed: 1000.25, prefetch: 2 });
+            const out = c.viaBackup(input);
+            assert.deepStrictEqual([seqOf(out), headerLive(out), tagNum(out, 'EXT-X-TWITCH-ELAPSED-SECS')], [55, 9055, 1020.25]);
+            const a = input.split('\n'), b = out.split('\n');
+            // Header lines other than the three numbers, the kept segments' lines and the hints are untouched.
+            const skip = (l) => /^#EXT-X-(MEDIA-SEQUENCE|TWITCH-LIVE-SEQUENCE|TWITCH-ELAPSED-SECS):/.test(l);
+            assert.deepStrictEqual(headerOf(out).filter((l) => !skip(l)), headerOf(input).filter((l) => !skip(l)));
+            const from = a.indexOf('https://b.invalid/seg/54.ts') + 1;
+            assert.deepStrictEqual(b.slice(b.indexOf('#EXT-X-DISCONTINUITY') + 1), a.slice(from));
+            assert.strictEqual(b[b.indexOf('#EXT-X-DISCONTINUITY') + 1], '#EXT-X-PROGRAM-DATE-TIME:' + new Date(T0 + 30000).toISOString(), 'the mark goes ahead of the segment\'s PROGRAM-DATE-TIME, where Twitch puts its own');
+            assert.strictEqual(out.endsWith('\n') && !out.includes('\n\n'), true);
+        });
+        check(file + ': a cut playlist carries the header Twitch itself writes for a playlist starting at that segment', () => {
+            // Every capture poll, cut to start where a later poll of the same playlist starts.
+            let compared = 0, liveStated = 0, liveUnknown = 0, liveOff = 0, elapsedExact = 0;
+            const c = ctx(file);
+            for (const name of fixtures) {
+                const polls = mainSessionPolls(require('./fixtures/' + name).mediaPolls);
+                for (let i = 0; i < polls.length; i++) {
+                    const a = segsOf(polls[i]);
+                    if (!a.every((s) => isFinite(s.time))) { continue; }
+                    for (let j = i + 1; j < Math.min(polls.length, i + 12); j++) {
+                        const first = segsOf(polls[j])[0];
+                        const k = first ? a.findIndex((s) => s.url === first.url) : -1;
+                        if (k <= 0) { continue; }
+                        c.reset();
+                        c.si.SpliceIdentity = 'backup:embed|' + BACKUP_URL;
+                        c.si.SpliceLastEndTime = a[k].time;
+                        const out = c.viaNative(polls[i]);
+                        const at = name + ' poll ' + i + ' cut to poll ' + j + ': ';
+                        assert.strictEqual(segsOf(out)[0].url, first.url, at + 'not cut where asked');
+                        compared++;
+                        assert.strictEqual(seqOf(out), seqOf(polls[j]), at + 'MEDIA-SEQUENCE');
+                        const mine = headerLive(out), theirs = headerLive(polls[j]);
+                        // The number Twitch writes, or none where Twitch writes none. midroll-fulltail is the one
+                        // capture whose own numbers do not agree with each other: its ad block carries no live number
+                        // (so past it the number is unknown and left out), and five polls later its header moves by
+                        // two for one segment (so a walk across that poll is one off).
+                        if (isNaN(mine)) {
+                            if (!isNaN(theirs)) { liveUnknown++; assert.ok(name.includes('fulltail'), at + 'live number dropped'); }
+                        } else if (mine !== theirs) {
+                            liveOff++;
+                            assert.ok(name.includes('fulltail') && Math.abs(mine - theirs) === 1, at + 'TWITCH-LIVE-SEQUENCE ' + mine + ', Twitch writes ' + theirs);
+                        } else {
+                            liveStated++;
+                        }
+                        assert.strictEqual(headerOf(out).filter((l) => l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')).length, isNaN(mine) ? 0 : 1);
+                        const firstBlock = out.split('\n').slice(0, out.split('\n').findIndex((l) => l.startsWith('#EXTINF')));
+                        assert.ok(firstBlock.filter((l) => l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')).length <= 1, at + 'the live number is stated twice');
+                        // Within 1s, as for the early release: on midroll-fulltail Twitch's own figure disagrees with its durations.
+                        const d = Math.abs(tagNum(out, 'EXT-X-TWITCH-ELAPSED-SECS') - tagNum(polls[j], 'EXT-X-TWITCH-ELAPSED-SECS'));
+                        assert.ok(d < 1, at + 'ELAPSED-SECS off by ' + d.toFixed(3) + 's');
+                        if (d < 0.001) { elapsedExact++; }
+                    }
+                }
+            }
+            assert.ok(compared >= 1900 && liveStated >= 1400 && liveUnknown + liveOff < 100, compared + ' compared, ' + liveStated + ' live numbers, ' + liveUnknown + ' unknown, ' + liveOff + ' one off');
+            assert.ok(elapsedExact / compared > 0.99, 'ELAPSED-SECS: ' + elapsedExact + ' of ' + compared + ' exact');
+        });
+        check(file + ': a segment that reaches past the served edge is kept whole, on any grid', () => {
+            for (const gridMs of [100, 500, 1000, 1500, 1950, 1960]) {
+                const c = ctx(file);
+                c.viaNative(native(100, 15));
+                // Backup segments start gridMs after the primary's: b=54 spans the edge unless it ends within 50ms of it.
+                const out = c.viaBackup(PL({ first: 45, count: 15, startMs: T0 + 10000 + gridMs - 2000, host: 'b.invalid' }));
+                const first = segsOf(out)[0];
+                assert.ok(first.time <= T0 + 30000 + 50 && first.end > T0 + 30000 + 50, gridMs + 'ms: first served segment ' + (first.time - T0) + '-' + (first.end - T0) + ' does not span the edge at 30000');
+                assert.deepStrictEqual(tags(out), [first.seq]);
+            }
+        });
+        check(file + ': a new source with nothing past the served edge keeps its newest segment only; far behind, it is served untrimmed', () => {
+            let c = ctx(file);
+            c.viaNative(native(100, 15));
+            // Ends 4s before the edge.
+            const near = c.viaBackup(backup(38, 15));
+            assert.deepStrictEqual([seqOf(near), segsOf(near).length, tags(near)], [52, 1, [52]]);
+            assert.ok(c.logs[0].includes('kept that segment only'), c.logs[0]);
+            // The next poll adds to it and never goes back.
+            const next = c.viaBackup(backup(39, 15));
+            assert.deepStrictEqual([seqOf(next), segsOf(next).length, tags(next)], [52, 2, [52]]);
+            c = ctx(file);
+            c.viaNative(native(100, 15));
+            // Ends 20s before the edge: its clock cannot be trusted to line up, so nothing is dropped.
+            const far = backup(30, 15);
+            const out = c.viaBackup(far);
+            assert.deepStrictEqual([seqOf(out), segsOf(out).length, tags(out)], [30, 15, [30]]);
+            assert.strictEqual(out.split('\n').filter((l) => l !== '#EXT-X-DISCONTINUITY').join('\n'), far);
+            assert.ok(c.logs[0].includes('served untrimmed'), c.logs[0]);
+            c = ctx(file);
+            c.viaNative(native(100, 15));
+            // Starts 10s past the edge: nothing to drop, the mark still says the timeline jumped.
+            const ahead = c.viaBackup(backup(60, 15));
+            assert.deepStrictEqual([seqOf(ahead), segsOf(ahead).length, tags(ahead)], [60, 15, [60]]);
+        });
+        check(file + ': a playlist it cannot date is marked, not trimmed', () => {
+            for (const o of [{ noPdt: true }, { times: [0, 2, 4, 3, 8].map((s) => T0 + 20000 + s * 1000) }]) {
+                const c = ctx(file);
+                c.viaNative(native(100, 15));
+                const input = backup(50, 5, o);
+                const out = c.viaBackup(input);
+                assert.deepStrictEqual([seqOf(out), segsOf(out).length, tags(out)], [50, 5, [50]]);
+                assert.strictEqual(out.split('\n').filter((l) => l !== '#EXT-X-DISCONTINUITY').join('\n'), input);
+                // The mark stays on that segment, and the next poll is not trimmed either.
+                const again = c.viaBackup(backup(51, 5, o.noPdt ? o : {}));
+                assert.deepStrictEqual([seqOf(again), segsOf(again).length], [51, 5]);
+            }
+        });
+        check(file + ': a segment that already carries a DISCONTINUITY is not marked twice', () => {
+            const c = ctx(file);
+            c.viaNative(native(100, 15));
+            const out = c.viaBackup(backup(45, 15, { discAt: 10 }));
+            assert.strictEqual(seqOf(out), 55);
+            assert.strictEqual(out.split('\n').filter((l) => l === '#EXT-X-DISCONTINUITY').length, 1);
+        });
+        check(file + ': left alone -- no stream state, a master playlist, a playlist without segments or without their URIs, a recovery replay', () => {
+            const c = ctx(file);
+            c.viaNative(native(100, 15));
+            const before = stateOf(c.si);
+            const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://x.invalid/a.m3u8\n';
+            const ended = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:9\n#EXT-X-ENDLIST\n';
+            const bare = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:9\n#EXT-X-PROGRAM-DATE-TIME:2026-12-02T06:00:40.000Z\n#EXTINF:2.000,live\n#EXT-X-PROGRAM-DATE-TIME:2026-12-02T06:00:42.000Z\n#EXTINF:2.000,live\nhttps://b.invalid/x.ts\n';
+            for (const t of [master, ended, bare]) {
+                assert.strictEqual(c.viaBackup(t), t);
+                assert.strictEqual(stateOf(c.si), before, 'state moved on a playlist that was left alone');
+            }
+            const replay = backup(45, 15);
+            assert.strictEqual(c.viaBackup(replay, null, { replay: true }), replay);
+            assert.strictEqual(stateOf(c.si), before, 'a recovery replay is not a source');
+            assert.strictEqual(c.align(NATIVE_URL, replay, replay, null, c.req()), replay);
+            assert.strictEqual(c.align(NATIVE_URL, replay, replay, c.si, null), replay);
+            assert.strictEqual(c.logs.length, 0);
+        });
+        check(file + ': the all-stripped freeze (the last clean native playlist again) counts as native and keeps native\'s cut', () => {
+            const c = ctx(file);
+            c.viaNative(native(100, 15));
+            c.viaBackup(backup(45, 15));
+            c.viaBackup(backup(56, 15));
+            const n1 = c.viaNative(native(118, 15));
+            assert.strictEqual(seqOf(n1), 131);
+            // A new break opens on the freeze: stripAdSegments answers with the snapshot of that same playlist.
+            const frozen = c.align(NATIVE_URL, native(119, 15), native(118, 15), c.si, c.req({ backupType: 'site', backupUrl: 'https://b.invalid/site.m3u8', snapshot: true }));
+            assert.deepStrictEqual([seqOf(frozen), c.si.SpliceIdentity, c.si.SpliceCount], [131, 'native', 2], 'the snapshot must not undo the cut or count as a switch');
+        });
+        check(file + ': segments the player was only given as PREFETCH hints count as served once the primary lists them', () => {
+            const c = ctx(file);
+            // The last clean primary playlist ends at 114 and hints 115 and 116.
+            c.viaNative(native(100, 15, { prefetch: 2 }));
+            assert.deepStrictEqual(c.si.SplicePrefetchUrls, ['https://n.invalid/seg/115.ts', 'https://n.invalid/seg/116.ts']);
+            // The ad poll's raw primary playlist lists both with their timing, so the served edge is T0+34s.
+            const out = c.viaBackup(backup(45, 15), native(102, 15));
+            assert.deepStrictEqual([seqOf(out), tags(out)], [57, [57]]);
+            // A hint the primary never listed is not counted.
+            const d = ctx(file);
+            d.viaNative(native(100, 15, { prefetch: 2 }));
+            assert.strictEqual(seqOf(d.viaBackup(backup(45, 15), native(100, 15))), 55);
+        });
+        check(file + ': another backup, or another variant of it, is a switch of its own; another playlist of the same source is not', () => {
+            const c = ctx(file);
+            c.viaNative(native(100, 15));
+            c.viaBackup(backup(45, 15));
+            c.viaBackup(backup(50, 15));
+            // The same backup type on a new variant url is a different playlist session: its numbers mean something else.
+            const other = c.viaBackup(PL({ first: 7, count: 15, startMs: T0 + 22000, host: 'b2.invalid' }), null, { backupUrl: 'https://backup.invalid/v1/playlist/360.m3u8' });
+            assert.deepStrictEqual([c.si.SpliceCount, seqOf(other), tags(other)], [2, 21, [21]]);
+            const site = c.viaBackup(PL({ first: 900, count: 15, startMs: T0 + 26000, host: 'b3.invalid' }), null, { backupType: 'site', backupUrl: 'https://backup.invalid/v1/playlist/site.m3u8' });
+            assert.deepStrictEqual([c.si.SpliceCount, seqOf(site), tags(site)], [3, 913, [913]]);
+            // Back on the primary (the edge is T0+56s, so 125-127 are gone) ...
+            const back = c.viaNative(native(125, 15));
+            assert.deepStrictEqual([c.si.SpliceCount, seqOf(back), tags(back)], [4, 128, [128]]);
+            // ... the player changing quality is not a switch: same source, another playlist. While the
+            // switch's edge is inside its window it is cut and marked at the same place as the first,
+            const edgeIn = PL({ first: 125, count: 15, startMs: T0 + 50000, host: 'n480.invalid' });
+            const cut = c.align('https://native.invalid/v1/playlist/480.m3u8', edgeIn, edgeIn, c.si, c.req());
+            assert.deepStrictEqual([c.si.SpliceCount, seqOf(cut), tags(cut)], [4, 128, [128]]);
+            // and once the edge has left its window it is not touched at all.
+            const edgeGone = PL({ first: 140, count: 15, startMs: T0 + 80000, host: 'n720.invalid' });
+            assert.strictEqual(c.align('https://native.invalid/v1/playlist/720.m3u8', edgeGone, edgeGone, c.si, c.req()), edgeGone);
+            assert.strictEqual(c.si.SpliceCount, 4);
+            assert.strictEqual(c.logs.length, 5, 'four switches and the 480p cut are logged, the untouched 720p playlist is not');
+        });
+        check(file + ': an answer that arrives late from the source just left is not a switch back, and a poll from before a reload is not spliced', () => {
+            const c = ctx(file);
+            c.viaNative(native(100, 15));
+            const early = c.req();
+            c.viaBackup(backup(45, 15));
+            const before = stateOf(c.si);
+            const late = native(101, 15);
+            assert.strictEqual(c.align(NATIVE_URL, late, late, c.si, early), late);
+            assert.strictEqual(stateOf(c.si), before);
+            assert.strictEqual(seqOf(c.viaBackup(backup(46, 15))), 55, 'the cut survives the late answer');
+            // A reload: the worker clears the state and stamps the time; older requests pass through.
+            const old = c.req();
+            c.si.SpliceIdentity = null; c.si.SpliceCount = 0; c.si.SpliceKeys = Object.create(null); c.si.SpliceLastEndTime = 0; c.si.SpliceResetAt = old.at + 1;
+            const stale = backup(47, 15);
+            assert.strictEqual(c.align(NATIVE_URL, native(100, 15), stale, c.si, Object.assign(old, { backupType: 'embed', backupUrl: BACKUP_URL })), stale);
+            assert.strictEqual(c.si.SpliceIdentity, null, 'a stale poll must not become the first playlist of the new player');
+            const fresh = native(120, 15);
+            assert.strictEqual(c.viaNative(fresh), fresh, 'the reloaded player\'s first playlist is served as it came');
+        });
+        check(file + ': a window that lies wholly before the cut is served as it came, never emptied', () => {
+            const c = ctx(file);
+            c.viaNative(native(100, 15));
+            c.viaBackup(backup(45, 15));
+            const back = backup(30, 15);
+            assert.strictEqual(c.viaBackup(back), back);
+            assert.strictEqual(seqOf(c.viaBackup(backup(47, 15))), 55, 'and the cut is still in force afterwards');
+        });
+        check(file + ': TriggeredPlayerReload clears the splice state of every stream and stamps the reset', () => {
+            const src = read(file);
+            const a = src.indexOf("} else if (e.data.key == 'TriggeredPlayerReload') {");
+            const b = src.indexOf("} else if (e.data.key == 'ReloadSkipped') {", a);
+            assert.ok(a > 0 && b > a && blobBody(src).includes(src.slice(a, b)), 'the reset must be in the worker inbox');
+            const c = ctx(file);
+            c.viaNative(native(100, 15, { prefetch: 2 }));
+            c.viaBackup(backup(45, 15));
+            const untouched = workerScope(file).streamInfo();
+            const flags = new Function('StreamInfos', 'e', 'let HasTriggeredPlayerReload = false;\nif (false) {\n' + src.slice(a, b) + '}\nreturn HasTriggeredPlayerReload;');
+            const t = Date.now();
+            const streams = []; streams.chan = c.si; streams.other = untouched;
+            assert.strictEqual(flags(streams, { data: { key: 'TriggeredPlayerReload' } }), true, 'the existing reload flag is still set');
+            for (const si of [c.si, untouched]) {
+                assert.deepStrictEqual([si.SpliceIdentity, si.SpliceCount, si.SpliceMinimumTime, si.SpliceLastEndTime, si.SplicePrefetchUrls, Object.keys(si.SpliceKeys), si.SpliceSwitchAt], [null, 0, 0, 0, [], [], 0]);
+                assert.ok(si.SpliceResetAt >= t && si.SpliceResetAt <= Date.now());
+            }
+        });
+        check(file + ': the splice is wired -- declared, serialized, fed by processM3U8 and stripAdSegments, last before the trace, and opt-out', () => {
+            const src = read(file);
+            const decl = new Function(extractFunction(file, 'declareOptions') + '\nconst o = {}; declareOptions(o); return o;')();
+            assert.deepStrictEqual([decl.DisableSpliceDiscontinuity, decl.SpliceFailed], [false, false]);
+            assert.ok(blobFunctionList(src).includes('alignPlaylistSplice'), 'alignPlaylistSplice must be serialized into the worker');
+            assert.ok(blobBody(src).includes('DisableSpliceDiscontinuity = ${DisableSpliceDiscontinuity};'), 'the flag must reach the worker');
+            assert.ok(src.includes("const lsDisableSpliceDiscontinuity = localStorage.getItem('twitchAdSolutions_disableSpliceDiscontinuity');") && src.includes("if (lsDisableSpliceDiscontinuity === 'true') {"));
+            const si = workerScope(file).streamInfo();
+            assert.deepStrictEqual([si.SpliceIdentity, si.SpliceCount, si.SpliceMinimumTime, si.SpliceLastEndTime, si.SplicePrefetchUrls, Object.keys(si.SpliceKeys), si.SpliceSwitchAt, si.SpliceResetAt], [null, 0, 0, 0, [], [], 0, 0]);
+            // The function reads nothing but its arguments and console.
+            const fn = extractFunction(file, 'alignPlaylistSplice');
+            for (const name of ['StreamInfos', 'StreamInfosByUrl', 'AdSegmentCache', 'DisableSpliceDiscontinuity', 'SpliceFailed', 'postMessage', 'playerBufferState']) {
+                assert.ok(!new RegExp('\\b' + name + '\\b').test(fn.replace(/\/\/.*$/gm, '')), 'alignPlaylistSplice reads ' + name);
+            }
+            // processM3U8 records which backup playlist it committed, by the url it was fetched from.
+            const pm = extractFunction(file, 'processM3U8');
+            const fetched = pm.indexOf('const m3u8Text = absolutizePlaylistUris(await streamM3u8Response.text(), streamM3u8Url);');
+            const recorded = pm.indexOf('backupUrlByType[playerType] = streamM3u8Url;');
+            assert.ok(fetched > 0 && recorded > fetched && recorded < pm.indexOf('fallbackM3u8 = m3u8Text;'), 'the url must be recorded for every playlist that can be committed, the fallback included');
+            assert.strictEqual((pm.match(/backupUrlByType\[/g) || []).length, 2);
+            const commit = pm.indexOf('textStr = backupM3u8;');
+            assert.ok(commit > 0 && pm.slice(commit, commit + 600).includes('if (served) { served.backupType = backupPlayerType; served.backupUrl = backupUrlByType[backupPlayerType] || null; }'), 'the commit must name the playlist it serves');
+            // stripAdSegments flags the two answers that are not the committed source.
+            const w = workerScope(file);
+            const wsi = w.streamInfo();
+            const AD_ONLY = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:20\n#EXT-X-DATERANGE:ID="x",CLASS="twitch-stitched-ad",START-DATE="2026-12-02T06:00:00.000Z",DURATION=30.0\n#EXTINF:2.000,DCM|1\nad1.ts\n';
+            wsi.LastCleanNativeM3U8 = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:19\n#EXTINF:2.000,live\nlive1.ts\n';
+            wsi.LastCleanNativePlaylistAt = Date.now();
+            const snap = { kind: 'backup:site', backupType: 'site', snapshot: false, replay: false };
+            w.stripAdSegments(AD_ONLY, false, wsi, false, snap);
+            assert.deepStrictEqual([snap.snapshot, snap.replay], [true, false]);
+            wsi.LastCleanNativePlaylistAt = Date.now() - 60000;
+            wsi.RecoverySegments = [{ extinf: '#EXTINF:2.000,live', url: 'live0.ts' }];
+            wsi.RecoverySegmentsAt = Date.now();
+            wsi.RecoveryStartSeq = 18;
+            const rep = { kind: 'native', snapshot: false, replay: false };
+            w.stripAdSegments(AD_ONLY, false, wsi, false, rep);
+            assert.deepStrictEqual([rep.snapshot, rep.replay], [false, true]);
+            // In the fetch hook: after processM3U8, before the trace and the capture, which see what is served.
+            const hook = extractFunction(file, 'hookWorkerFetch');
+            const p = hook.indexOf('let processedText = removeClientSideAdSlotMarkers(await processM3U8(url, rawText, realFetch, served));');
+            const s = hook.indexOf('processedText = alignPlaylistSplice(url, rawText, processedText, StreamInfosByUrl[url], served);');
+            assert.ok(p > 0 && s > p && s < hook.indexOf('traceM3u8Splice(url, processedText') && s < hook.indexOf('capturePlaylistPoll(url, rawText, processedText);'), 'order: process, splice, trace, capture');
+            assert.ok(hook.slice(p, s).includes('if (!DisableSpliceDiscontinuity && !SpliceFailed) {'));
+            assert.ok(/if \(url\.endsWith\('m3u8'\)\) \{\n +const playlistRequestedAt = Date\.now\(\);/.test(hook), 'the request time is taken before the request is made');
+            assert.ok(hook.includes("const served = { kind: 'native', at: playlistRequestedAt, backupType: null, backupUrl: null, snapshot: false, replay: false };"));
+        });
+    }
+    check('fork: alignPlaylistSplice is the same in both testing files, and the release pair carries none of it', () => {
+        assert.strictEqual(extractFunction(FORK_FILES[0], 'alignPlaylistSplice'), extractFunction(FORK_FILES[1], 'alignPlaylistSplice'));
+        for (const f of VAFT.filter((x) => !x.includes('testing'))) {
+            assert.ok(!/alignPlaylistSplice|SpliceIdentity|DisableSpliceDiscontinuity|disableSpliceDiscontinuity/.test(read(f)), f);
+        }
+    });
+}
+
 asyncChecks.then(() => {
     // Only helpers that were ported verbatim across all four files. Byte-identity is NOT the
     // invariant for the rest: CLAUDE.md describes the pairs as "same logic, different format",
@@ -8828,6 +9380,7 @@ asyncChecks.then(() => {
     driftGuard();
     forkAvTrace();
     forkAdOwnedResume();
+    forkSpliceContinuity();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
     process.exit(failed > 0 ? 1 : 0);
 });
