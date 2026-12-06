@@ -3169,16 +3169,18 @@ function workerBlobVariables() {
 }
 
 function streamInfoFieldCounts() {
-    check('createStreamInfo: the field counts in CLAUDE.md are correct', () => {
-        const doc = read('CLAUDE.md');
-        const m = doc.match(/declares all fields up-front \((\d+) fields vaft, (\d+) fields video-swap-new/);
-        assert.ok(m, 'CLAUDE.md no longer states the field counts in the expected form');
+    // Fork: CLAUDE.md is not tracked here (the fork keeps its own notes in an untracked file of that
+    // name), so this cannot read the counts from it as upstream's test does. The figures upstream's
+    // CLAUDE.md states at 68.5.90 are pinned instead. Same purpose: a field added to or lost from a
+    // release createStreamInfo fails here until the number is changed on purpose.
+    const DOCUMENTED = { vaft: 72, videoSwapNew: 40 };
+    check('createStreamInfo: the field counts are the documented ones (72 vaft, 40 video-swap-new)', () => {
         const counted = (f) => (extractFunction(f, 'createStreamInfo')
             .match(/^\s{12}[A-Za-z_][A-Za-z0-9_]*:/gm) || []).length;
-        assert.strictEqual(counted(VAFT[0]), Number(m[1]),
-            'vaft createStreamInfo has ' + counted(VAFT[0]) + ' fields; CLAUDE.md says ' + m[1]);
-        assert.strictEqual(counted(VSN[0]), Number(m[2]),
-            'video-swap-new createStreamInfo has ' + counted(VSN[0]) + ' fields; CLAUDE.md says ' + m[2]);
+        assert.strictEqual(counted(VAFT[0]), DOCUMENTED.vaft,
+            'vaft createStreamInfo has ' + counted(VAFT[0]) + ' fields; documented: ' + DOCUMENTED.vaft);
+        assert.strictEqual(counted(VSN[0]), DOCUMENTED.videoSwapNew,
+            'video-swap-new createStreamInfo has ' + counted(VSN[0]) + ' fields; documented: ' + DOCUMENTED.videoSwapNew);
     });
 
     // A field line carrying two '//' markers means an insertion split an existing trailing
