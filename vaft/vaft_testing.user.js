@@ -121,6 +121,7 @@
         scope.DisableAdOwnedResume = false;// Ad-owned pause handling (testing, fork build): a no-interaction pause during a break or the 15s after it is Twitch's own ad-transition pause, not user intent. It is resumed through Twitch's player (checks 180/650ms after the pause, at most 3 resumes per break), checked at ad start and resumed at break end (watchdog-backed). Only ever calls play(): reloads and seeks stay with the existing recovery. Default on. Set twitchAdSolutions_disableAdOwnedResume=true to turn it OFF (every visible-tab pause is user intent again).
         scope.DisableSpliceDiscontinuity = false;// Playlist splice continuity (testing, fork build): at every switch of playlist source (native → backup, one backup → another, backup → native) the segments the player was already offered are trimmed off the new playlist and the first one kept is marked with #EXT-X-DISCONTINUITY. Runs last, on the playlist the early release produced; MEDIA-SEQUENCE is only ever raised, by the number of segments removed, and never lowered again for that playlist. Default on. Set twitchAdSolutions_disableSpliceDiscontinuity=true to turn it OFF (playlists are then served exactly as upstream produces them).
         scope.SpliceFailed = false;
+        scope.KeepSevenTvCompressor = true;// 7TV Next audio compressor keeper (testing, fork build): 7TV's compressor is per <video> and resets to its "enable by default" setting (off) every time the element is replaced, which 7TV itself does on every player setSrc()/load() once the compressor has touched the element. When you had it on, it is re-enabled (a synthetic click on 7TV's own button, at most 3 per reload) after a reload or resume issued here. Never touched when you left it off or turned it off. Default on. Set twitchAdSolutions_keep7tvCompressor=false to turn it OFF.
         scope.AvSyncTrace = true;// A/V sync trace (testing, fork build): [AV TRACE] logs every change of the playlist source handed to the player, BLANK_MP4 substitutions and per-track SourceBuffer ranges / timestampOffset changes during an ad break and for 30s after it. Default on. Set twitchAdSolutions_avSyncTrace=false to silence it. Call avSyncMark() in the console when you notice desync.
         scope.AvTraceBlankServed = 0;
         scope.AvTraceFailed = false;
@@ -4174,6 +4175,7 @@
         playerBufferState.lastAdResumeAt = Date.now();
         if (player && typeof player.play === 'function') {
             playPlayer(player, context);
+            openSevenTvCompressorReassertWindow('a resume');
             // allowNudge=false for a first attempt whose caller re-checks shortly after: a wrapper
             // play() that lands asynchronously would otherwise be answered with a needless
             // pause/play on the same tick. Never nudged on a hidden page or inside the
@@ -4278,6 +4280,117 @@
             }
         } else if (resumePlayerAfterAdIfNeeded('after the ad break (watchdog)')) {
             playerBufferState.adResumeWatchdogAttempts = (playerBufferState.adResumeWatchdogAttempts || 0) + 1;
+        }
+    }
+    // 7TV Next audio compressor keeper (testing, fork build; twitchAdSolutions_keep7tvCompressor).
+    // The compressor lives in the closed-source "7TV Next" build (seventv-next@7tv.app):
+    // MediaElementAudioSourceNode → DynamicsCompressorNode on the current <video>. Its on/off is
+    // per element and not persisted — it resets to 7TV's "enable by default" setting (off unless
+    // changed) whenever a new <video> is adopted — and 7TV wraps the player's setSrc()/load() to
+    // replace the <video> whenever the compressor ever touched it (the FrankerFaceZ pattern, see
+    // armFfzCompressorResume). So every reload this script triggers (early reload mid-break, post-ad
+    // reload, HEVC reload) silently drops a compressor the user had switched on. Nothing is exported
+    // to the page; the one handle is the player-controls button,
+    // button.seventv-player-audio-compressor[data-a-target="seventv-player-audio-compressor-button"]:
+    // .is-active = on, .is-unavailable + disabled = no eligible <video> adopted yet. Its click
+    // handler flips the per-element state synchronously (no isTrusted check) and does nothing until
+    // the new element is adopted, so a synthetic click is safe to retry.
+    // Preference: the user's own clicks on the button (capture listener) and the button's steady
+    // state. Re-assert window: opened on a <video> identity change, a reload and a resume issued
+    // here; while it is open and the preference is "on", the button is clicked (at most 3 times,
+    // 2.5s apart — 7TV enables asynchronously, AudioContext.resume() can take up to 1s) until it
+    // shows .is-active. A compressor the user never switched on, or switched off, is never touched.
+    // Separate from armFfzCompressorResume, which restores playback (not the compressor) for FFZ.
+    const SevenTvCompressorButtonSelector = 'button.seventv-player-audio-compressor, [data-a-target="seventv-player-audio-compressor-button"]';
+    const SevenTvCompressorReassertWindowMs = 20000;// 7TV re-adopts the new <video> on a 1-10s poll
+    const SevenTvCompressorClickSpacingMs = 2500;
+    const SevenTvCompressorMaxClicksPerWindow = 3;
+    const sevenTvCompressorState = { want: null, videoElement: null, reassertUntil: 0, reassertReason: '', clicks: 0, lastClickAt: 0, lastUserToggleAt: 0, ownClick: false, loggedDetected: false, loggedReassert: false, loggedGiveUp: false };
+    function getSevenTvCompressorButton() {
+        try { return document.querySelector(SevenTvCompressorButtonSelector); } catch { return null; }
+    }
+    function isSevenTvCompressorOn(btn) { return btn.classList.contains('is-active'); }
+    function isSevenTvCompressorAvailable(btn) { return !btn.disabled && !btn.classList.contains('is-unavailable'); }
+    function openSevenTvCompressorReassertWindow(reason) {
+        const st = sevenTvCompressorState;
+        if (!KeepSevenTvCompressor || st.want !== true) { return; }
+        const now = Date.now();
+        if (now < st.reassertUntil) {
+            st.reassertUntil = now + SevenTvCompressorReassertWindowMs;// extend; keep the click budget
+            return;
+        }
+        st.reassertUntil = now + SevenTvCompressorReassertWindowMs;
+        st.reassertReason = reason;
+        st.clicks = 0;
+        st.loggedReassert = false;
+        st.loggedGiveUp = false;
+    }
+    function initSevenTvCompressorKeeper() {
+        if (!KeepSevenTvCompressor) { return; }
+        document.addEventListener('click', (e) => {
+            try {
+                const st = sevenTvCompressorState;
+                if (st.ownClick) { return; }
+                const btn = e.target instanceof Element ? e.target.closest(SevenTvCompressorButtonSelector) : null;
+                if (!btn || !isSevenTvCompressorAvailable(btn)) { return; }
+                // 7TV flips its state in its own bubble-phase handler — read the pre-click state here (capture)
+                const turningOn = !isSevenTvCompressorOn(btn);
+                st.want = turningOn;
+                st.lastUserToggleAt = Date.now();
+                st.reassertUntil = 0;
+                console.log('[AD DEBUG] 7TV audio compressor turned ' + (turningOn ? 'on' : 'off') + ' by you — vaft will ' + (turningOn ? 're-enable it after player reloads and resumes' : 'leave it off'));
+            } catch {}
+        }, true);
+    }
+    // Every buffer-monitor tick (ad breaks included).
+    function keepSevenTvCompressor() {
+        if (!KeepSevenTvCompressor) { return; }
+        const btn = getSevenTvCompressorButton();
+        if (!btn) { return; }
+        const st = sevenTvCompressorState;
+        if (!st.loggedDetected) {
+            st.loggedDetected = true;
+            console.log('[AD DEBUG] 7TV Next audio compressor found — its on/off is per <video> element and resets on every player reload; while you keep it on, vaft re-enables it after reloads and resumes (opt-out: twitchAdSolutions_keep7tvCompressor=false)');
+        }
+        const now = Date.now();
+        // <video> identity: 7TV swaps the element on every setSrc()/load() once the compressor touched it,
+        // and a hard reload hands out a new one — both reset the compressor to "enable by default".
+        const videoEl = playerForMonitoringBuffering?.player?.getHTMLVideoElement?.() || null;
+        if (videoEl && st.videoElement && st.videoElement !== videoEl) { openSevenTvCompressorReassertWindow('a <video> element replacement'); }
+        if (videoEl) { st.videoElement = videoEl; }
+        const on = isSevenTvCompressorOn(btn);
+        const available = isSevenTvCompressorAvailable(btn);
+        if (now >= st.reassertUntil) {
+            // Steady state: the button shows the preference (your toggle, or 7TV's "enable by default").
+            if (available && now - st.lastUserToggleAt > 1500) { st.want = on; }
+            return;
+        }
+        if (st.want !== true) { return; }
+        if (on) {
+            if (st.clicks > 0) { console.log('[AD DEBUG] 7TV audio compressor re-enabled after ' + st.reassertReason + ' (' + st.clicks + ' click' + (st.clicks === 1 ? '' : 's') + ')'); }
+            st.reassertUntil = 0;
+            return;
+        }
+        if (!available) { return; }// 7TV has not adopted the new <video> yet — its button is disabled
+        if (st.clicks >= SevenTvCompressorMaxClicksPerWindow) {
+            if (!st.loggedGiveUp) {
+                st.loggedGiveUp = true;
+                console.log('[AD DEBUG] 7TV audio compressor still off after ' + st.clicks + ' clicks (' + st.reassertReason + ') — leaving it; toggle it by hand');
+            }
+            return;
+        }
+        if (now - st.lastClickAt < SevenTvCompressorClickSpacingMs) { return; }
+        st.clicks++;
+        st.lastClickAt = now;
+        if (!st.loggedReassert) {
+            st.loggedReassert = true;
+            console.log('[AD DEBUG] 7TV audio compressor was on before ' + st.reassertReason + ' and 7TV reset it on the new <video> — re-enabling it (synthetic click on the 7TV button)');
+        }
+        st.ownClick = true;
+        try { btn.click(); } catch {} finally { st.ownClick = false; }
+        if (isSevenTvCompressorOn(btn)) {
+            console.log('[AD DEBUG] 7TV audio compressor re-enabled after ' + st.reassertReason + ' (click ' + st.clicks + ')');
+            st.reassertUntil = 0;
         }
     }
     // Poll the player state to detect and fix buffering caused by ad stream switching
@@ -4725,6 +4838,8 @@
                 } catch {}
             }
         }
+        // Fork build: 7TV Next audio compressor keeper (see keepSevenTvCompressor).
+        try { keepSevenTvCompressor(); } catch {}
         // Fork build: post-break resume watchdog (see runAdResumeWatchdog).
         try { runAdResumeWatchdog(playerForMonitoringBuffering && playerForMonitoringBuffering.player); } catch {}
         // Loading-circle health check: during an ad strip+recovery loop the normal buffer monitor
@@ -5357,6 +5472,7 @@
         if (isPausePlay) {
             player.pause();
             playPlayer(player, 'pause/play fix');
+            openSevenTvCompressorReassertWindow('a pause/play fix');
             playerBufferState.weJustPaused = Date.now();
             return;
         }
@@ -5548,6 +5664,8 @@
             // Guarded: nothing here may stop the reload itself.
             try { armFfzCompressorResume(preReloadVideo); } catch {}
             playerState.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: refreshToken });
+            // Fork build: 7TV swaps the element inside setSrc too and resets its compressor. Guarded like the line above.
+            try { openSevenTvCompressorReassertWindow('a player reload'); } catch {}
             postTwitchWorkerMessage('TriggeredPlayerReload');
             // Resume playback with retry — only if user hadn't manually paused
             if (adOwnedPaused) {
@@ -6137,6 +6255,11 @@
             DisableSpliceDiscontinuity = true;
             console.log('[AD DEBUG] Playlist splice continuity DISABLED via localStorage — at a source switch the playlist is handed to the player exactly as upstream produces it (A/B isolation)');
         }
+        const lsKeep7tvCompressor = localStorage.getItem('twitchAdSolutions_keep7tvCompressor');
+        if (lsKeep7tvCompressor === 'false') {
+            KeepSevenTvCompressor = false;
+            console.log('[AD DEBUG] 7TV audio compressor keeper disabled via localStorage — a reload-reset compressor stays off until you toggle it');
+        }
         const lsAvSyncTrace = localStorage.getItem('twitchAdSolutions_avSyncTrace');
         if (lsAvSyncTrace === 'false') {
             AvSyncTrace = false;
@@ -6156,6 +6279,7 @@
     if (!DisableAdOwnedResume) {
         initPlaybackControlInteractionMonitor();
     }
+    initSevenTvCompressorKeeper();
     hookWindowWorker();
     hookFetch();
     // Hook XHR to detect CSAI ad requests that bypass fetch

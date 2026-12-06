@@ -8407,7 +8407,8 @@ const forkBraceFrom = (src, startText) => {
 function forkResumeBlock(file) {
     const src = read(file);
     const a = src.indexOf('    const PlaybackControlInteractionWindowMs = 1200;');
-    const b = src.indexOf('    // Poll the player state to detect and fix buffering caused by ad stream switching', a);
+    // Ends where the next fork block (the 7TV compressor keeper) starts.
+    const b = src.indexOf('    // 7TV Next audio compressor keeper (testing, fork build; twitchAdSolutions_keep7tvCompressor).', a);
     assert.ok(a > 0 && b > a, file + ': ad-owned resume block anchors');
     return src.slice(a, b);
 }
@@ -8426,7 +8427,7 @@ function forkResumeScope(file, opts) {
         pause() { calls.push('wrapper.pause'); this.wrapperNoop = false; video.paused = true; },
         getHTMLVideoElement: () => video,
     };
-    const state = { hidden: false, hasWrapper: true, backgroundTimersCleared: 0 };
+    const state = { hidden: false, hasWrapper: true, backgroundTimersCleared: 0, compressorWindows: [] };
     const listeners = {};
     const mediaSession = { handlers: {}, setActionHandler(a, h) { this.handlers[a] = h; } };
     class FakeEl {
@@ -8453,6 +8454,7 @@ function forkResumeScope(file, opts) {
     const fn = new Function('playerBufferState', 'getPlayerAndState', 'getPlayerVideoElement', 'playPlayer', 'isDocumentHidden',
         'clearBackgroundResumeTimers', 'maskAsNative', 'console', 'setTimeout', 'clearTimeout', 'Date', 'window', 'navigator',
         'Element', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'DisableAdOwnedResume', 'DisableBackgroundResume',
+        'openSevenTvCompressorReassertWindow',
         forkResumeBlock(file) + '\nreturn { ' + names.join(', ') + ' };');
     const api = fn(pbs,
         () => (state.hasWrapper ? { player, state: {} } : null),
@@ -8467,7 +8469,8 @@ function forkResumeScope(file, opts) {
         { now: () => clock.now },
         { addEventListener: (type, f, capture) => { (listeners[type] = listeners[type] || []).push({ f, capture }); } },
         { mediaSession },
-        FakeEl, FakeEl, FakeInput, Unused, Unused, o.disableAdOwnedResume, o.disableBackgroundResume);
+        FakeEl, FakeEl, FakeInput, Unused, Unused, o.disableAdOwnedResume, o.disableBackgroundResume,
+        (reason) => { state.compressorWindows.push(reason); });
     video.play = () => { calls.push('element.play'); video.paused = false; };
     const advance = (ms) => {
         const end = clock.now + ms;
@@ -9296,6 +9299,198 @@ function forkSpliceContinuity() {
     });
 }
 
+// 7TV Next audio compressor keeper. Main-thread code inside the IIFE: the real text is sliced
+// between fixed anchors and run against a fake 7TV button, a fake player and a fake clock. What
+// these pin is that it only ever restores a compressor the user had on, with a bounded number of
+// clicks on 7TV's own button, and that it does nothing at all without 7TV or when opted out.
+function forkSevenTvKeeper() {
+    console.log('\n--- fork: 7TV Next audio compressor keeper ---');
+    const scope = (file, opts) => {
+        const src = read(file);
+        const a = src.indexOf('    const SevenTvCompressorButtonSelector = ');
+        const b = src.indexOf('    // Poll the player state to detect and fix buffering caused by ad stream switching', a);
+        assert.ok(a > 0 && b > a, file + ': keeper block anchors');
+        const o = opts || {};
+        const logs = [], listeners = [];
+        const w = { now: 1000000, btn: null, video: { id: 1 }, logs, listeners };
+        class FakeElement {}
+        // 7TV's button: is-active = on, disabled + is-unavailable = no <video> adopted yet. `flips` is
+        // how its click handler answers: 'sync' flips at once, 'never' not at all, 'manual' leaves it to the test.
+        w.makeButton = (flips) => {
+            const classes = new Set();
+            const btn = new FakeElement();
+            btn.classList = { contains: (c) => classes.has(c) };
+            btn.disabled = false;
+            btn.clicks = 0;
+            btn.closest = () => btn;
+            btn.set = (on) => { if (on) { classes.add('is-active'); } else { classes.delete('is-active'); } };
+            btn.adopted = (yes) => { btn.disabled = !yes; if (yes) { classes.delete('is-unavailable'); } else { classes.add('is-unavailable'); classes.delete('is-active'); } };
+            btn.click = () => {
+                btn.clicks++;
+                // The synthetic click reaches the page's capture listeners like any other.
+                for (const l of listeners) { l.fn({ target: btn }); }
+                if (flips === 'sync' && !btn.disabled) { btn.set(!classes.has('is-active')); }
+            };
+            return btn;
+        };
+        // The user clicking it: the capture listener sees the state before 7TV's handler flips it.
+        w.userClick = () => { for (const l of listeners) { l.fn({ target: w.btn }); } w.btn.set(!w.btn.classList.contains('is-active')); };
+        w.replaceVideo = () => { w.video = { id: w.video.id + 1 }; w.btn.adopted(false); };
+        const api = new Function('document', 'Element', 'console', 'Date', 'KeepSevenTvCompressor', 'playerForMonitoringBuffering',
+            src.slice(a, b) + '\nreturn { keepSevenTvCompressor, openSevenTvCompressorReassertWindow, initSevenTvCompressorKeeper, sevenTvCompressorState, SevenTvCompressorButtonSelector };')(
+            { querySelector: (sel) => { w.lastSelector = sel; return w.btn; }, addEventListener: (type, fn, capture) => listeners.push({ type, fn, capture }) },
+            FakeElement, { log: (m) => logs.push(String(m)) }, { now: () => w.now }, o.keep !== false, { player: { getHTMLVideoElement: () => w.video } });
+        Object.assign(w, api);
+        w.tick = (ms) => { w.now += (ms === undefined ? 500 : ms); w.keepSevenTvCompressor(); };
+        return w;
+    };
+    for (const file of FORK_FILES) {
+        check(file + ': a compressor the user switched on is re-enabled after the <video> is replaced -- one click, once 7TV has adopted the new element', () => {
+            const w = scope(file);
+            w.initSevenTvCompressorKeeper();
+            assert.deepStrictEqual(w.listeners.map((l) => [l.type, l.capture]), [['click', true]]);
+            w.btn = w.makeButton('sync');
+            w.tick();
+            assert.strictEqual(w.lastSelector, 'button.seventv-player-audio-compressor, [data-a-target="seventv-player-audio-compressor-button"]');
+            w.userClick();
+            assert.ok(w.logs.some((l) => l.includes('7TV audio compressor turned on by you')), w.logs.join(' | '));
+            for (let i = 0; i < 6; i++) { w.tick(); }
+            assert.strictEqual(w.btn.clicks, 0, 'a compressor that is on is left alone');
+            // A reload: 7TV replaces the element, the compressor is off and the button unavailable until it adopts the new one.
+            w.replaceVideo();
+            for (let i = 0; i < 6; i++) { w.tick(); }
+            assert.strictEqual(w.btn.clicks, 0, 'no click while 7TV has not adopted the new element');
+            w.btn.adopted(true);
+            w.tick();
+            assert.strictEqual(w.btn.clicks, 1);
+            assert.ok(w.btn.classList.contains('is-active'));
+            assert.ok(w.logs.some((l) => l.includes('7TV audio compressor re-enabled after a <video> element replacement (click 1)')), w.logs.join(' | '));
+            for (let i = 0; i < 60; i++) { w.tick(); }
+            assert.strictEqual(w.btn.clicks, 1, 'once it is back on nothing more is clicked');
+            assert.strictEqual(w.logs.filter((l) => l.includes('turned o')).length, 1, 'its own click is not taken for the user\'s');
+        });
+        check(file + ': a compressor the user never switched on, or switched off, is never clicked', () => {
+            const never = scope(file);
+            never.initSevenTvCompressorKeeper();
+            never.btn = never.makeButton('sync');
+            for (let i = 0; i < 4; i++) { never.tick(); }
+            never.replaceVideo(); never.btn.adopted(true);
+            never.openSevenTvCompressorReassertWindow('a player reload');
+            for (let i = 0; i < 60; i++) { never.tick(); }
+            assert.strictEqual(never.btn.clicks, 0);
+            const off = scope(file);
+            off.initSevenTvCompressorKeeper();
+            off.btn = off.makeButton('sync');
+            off.tick();
+            off.userClick();
+            for (let i = 0; i < 4; i++) { off.tick(); }
+            off.userClick();
+            assert.ok(off.logs.some((l) => l.includes('turned off by you — vaft will leave it off')), off.logs.join(' | '));
+            off.replaceVideo(); off.btn.adopted(true);
+            off.openSevenTvCompressorReassertWindow('a player reload');
+            for (let i = 0; i < 60; i++) { off.tick(); }
+            assert.strictEqual(off.btn.clicks, 0);
+            // Turned off inside an open re-assert window: the window closes at once.
+            const mid = scope(file);
+            mid.initSevenTvCompressorKeeper();
+            mid.btn = mid.makeButton('manual');
+            mid.tick(); mid.userClick();
+            for (let i = 0; i < 4; i++) { mid.tick(); }
+            mid.replaceVideo(); mid.btn.adopted(true);
+            mid.tick();
+            assert.strictEqual(mid.btn.clicks, 1);
+            mid.btn.set(true);
+            mid.tick();
+            mid.userClick();
+            for (let i = 0; i < 60; i++) { mid.tick(); }
+            assert.strictEqual(mid.btn.clicks, 1, 'the user turned it off after the re-enable: respected');
+            assert.strictEqual(mid.btn.classList.contains('is-active'), false);
+        });
+        check(file + ': clicks are 2.5s apart and capped at 3 per window, then it gives up and says so once', () => {
+            const w = scope(file);
+            w.initSevenTvCompressorKeeper();
+            w.btn = w.makeButton('never');
+            w.tick();
+            w.btn.set(true); w.sevenTvCompressorState.want = true;
+            w.replaceVideo(); w.btn.adopted(true);
+            const at = [];
+            let seen = 0;
+            for (let i = 0; i < 80; i++) { w.tick(); if (w.btn.clicks > seen) { seen = w.btn.clicks; at.push(w.now); } }
+            assert.strictEqual(w.btn.clicks, 3);
+            assert.ok(at[1] - at[0] >= 2500 && at[2] - at[1] >= 2500, 'spacing ' + at.map((t) => t - at[0]).join(','));
+            assert.strictEqual(w.logs.filter((l) => l.includes('still off after 3 clicks')).length, 1);
+            assert.strictEqual(w.logs.filter((l) => l.includes('re-enabling it (synthetic click on the 7TV button)')).length, 1);
+            // 7TV enabling asynchronously: one click, and the later tick that finds it on reports it.
+            const slow = scope(file);
+            slow.initSevenTvCompressorKeeper();
+            slow.btn = slow.makeButton('manual');
+            slow.tick();
+            slow.btn.set(true); slow.sevenTvCompressorState.want = true;
+            slow.replaceVideo(); slow.btn.adopted(true);
+            slow.tick(); slow.tick();
+            assert.strictEqual(slow.btn.clicks, 1, 'no second click inside the spacing');
+            slow.btn.set(true);
+            slow.tick();
+            assert.ok(slow.logs.some((l) => l.includes('7TV audio compressor re-enabled after a <video> element replacement (1 click)')), slow.logs.join(' | '));
+        });
+        check(file + ': a reload or resume opens the window only for a compressor that was on, and an open window keeps its click budget', () => {
+            const w = scope(file);
+            w.btn = w.makeButton('never');
+            const st = w.sevenTvCompressorState;
+            w.openSevenTvCompressorReassertWindow('a player reload');
+            assert.strictEqual(st.reassertUntil, 0, 'no preference yet');
+            st.want = false;
+            w.openSevenTvCompressorReassertWindow('a player reload');
+            assert.strictEqual(st.reassertUntil, 0, 'left off');
+            st.want = true;
+            w.openSevenTvCompressorReassertWindow('a player reload');
+            assert.deepStrictEqual([st.reassertUntil, st.reassertReason, st.clicks], [w.now + 20000, 'a player reload', 0]);
+            st.clicks = 2;
+            w.now += 5000;
+            w.openSevenTvCompressorReassertWindow('a resume');
+            assert.deepStrictEqual([st.reassertUntil, st.reassertReason, st.clicks], [w.now + 20000, 'a player reload', 2], 'extended, same budget');
+        });
+        check(file + ': without 7TV, or opted out, nothing is installed, clicked or logged', () => {
+            const none = scope(file);
+            none.initSevenTvCompressorKeeper();
+            for (let i = 0; i < 10; i++) { none.tick(); }
+            assert.deepStrictEqual(none.logs, []);
+            const off = scope(file, { keep: false });
+            off.initSevenTvCompressorKeeper();
+            assert.deepStrictEqual(off.listeners, [], 'opted out: no click listener');
+            off.btn = off.makeButton('sync');
+            off.btn.set(true); off.sevenTvCompressorState.want = true;
+            off.replaceVideo(); off.btn.adopted(true);
+            off.openSevenTvCompressorReassertWindow('a player reload');
+            for (let i = 0; i < 20; i++) { off.tick(); }
+            assert.deepStrictEqual([off.btn.clicks, off.logs.length, off.sevenTvCompressorState.reassertUntil], [0, 0, 0]);
+        });
+        check(file + ': the keeper is wired -- option, monitor tick, the three places a window opens, init and opt-out', () => {
+            const src = read(file);
+            const decl = new Function(extractFunction(file, 'declareOptions') + '\nconst o = {}; declareOptions(o); return o;')();
+            assert.strictEqual(decl.KeepSevenTvCompressor, true);
+            assert.ok(src.includes("const lsKeep7tvCompressor = localStorage.getItem('twitchAdSolutions_keep7tvCompressor');") && src.includes("if (lsKeep7tvCompressor === 'false') {"));
+            assert.ok(src.includes('    initSevenTvCompressorKeeper();\n    hookWindowWorker();'), 'installed at startup');
+            assert.ok(src.includes('        try { keepSevenTvCompressor(); } catch {}\n'), 'run from the buffer monitor, guarded');
+            const task = extractFunction(file, 'doTwitchPlayerTask');
+            const setSrc = task.indexOf('playerState.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: refreshToken });');
+            const open = task.indexOf("try { openSevenTvCompressorReassertWindow('a player reload'); } catch {}");
+            assert.ok(setSrc > 0 && open > setSrc && open < task.indexOf("postTwitchWorkerMessage('TriggeredPlayerReload');"), 'opened right after setSrc, and it cannot stop the reload');
+            assert.ok(task.includes("playPlayer(player, 'pause/play fix');\n            openSevenTvCompressorReassertWindow('a pause/play fix');"));
+            assert.ok(forkResumeBlock(file).includes("playPlayer(player, context);\n            openSevenTvCompressorReassertWindow('a resume');"));
+            // Main thread only: none of it is serialized into the worker.
+            assert.ok(!blobFunctionList(src).some((n) => /SevenTv/.test(n)) && !/SevenTv|seventv-player/.test(blobBody(src)), 'the keeper must stay out of the worker blob');
+        });
+    }
+    check('fork: the keeper is the same in both testing files, and the release pair carries none of it', () => {
+        const block = (f) => { const s = read(f); const a = s.indexOf('    const SevenTvCompressorButtonSelector = '); return s.slice(a, s.indexOf('    // Poll the player state to detect and fix buffering caused by ad stream switching', a)); };
+        assert.strictEqual(block(FORK_FILES[0]), block(FORK_FILES[1]));
+        for (const f of VAFT.filter((x) => !x.includes('testing'))) {
+            assert.ok(!/SevenTvCompressor|keep7tvCompressor|seventv-player-audio-compressor/.test(read(f)), f);
+        }
+    });
+}
+
 asyncChecks.then(() => {
     // Only helpers that were ported verbatim across all four files. Byte-identity is NOT the
     // invariant for the rest: CLAUDE.md describes the pairs as "same logic, different format",
@@ -9381,6 +9576,7 @@ asyncChecks.then(() => {
     forkAvTrace();
     forkAdOwnedResume();
     forkSpliceContinuity();
+    forkSevenTvKeeper();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
     process.exit(failed > 0 ? 1 : 0);
 });
