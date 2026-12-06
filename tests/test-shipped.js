@@ -9281,13 +9281,14 @@ function forkSpliceContinuity() {
                 assert.ok(si.SpliceResetAt >= t && si.SpliceResetAt <= Date.now());
             }
         });
-        check(file + ': the splice is wired -- declared, serialized, fed by processM3U8 and stripAdSegments, last before the trace, and opt-out', () => {
+        check(file + ': the splice is wired -- declared, serialized, fed by processM3U8 and stripAdSegments, last before the trace, and opt-in (off by default in 715.1.0)', () => {
             const src = read(file);
             const decl = new Function(extractFunction(file, 'declareOptions') + '\nconst o = {}; declareOptions(o); return o;')();
-            assert.deepStrictEqual([decl.DisableSpliceDiscontinuity, decl.SpliceFailed], [false, false]);
+            assert.deepStrictEqual([decl.DisableSpliceDiscontinuity, decl.SpliceFailed], [true, false]);
             assert.ok(blobFunctionList(src).includes('alignPlaylistSplice'), 'alignPlaylistSplice must be serialized into the worker');
             assert.ok(blobBody(src).includes('DisableSpliceDiscontinuity = ${DisableSpliceDiscontinuity};'), 'the flag must reach the worker');
             assert.ok(src.includes("const lsDisableSpliceDiscontinuity = localStorage.getItem('twitchAdSolutions_disableSpliceDiscontinuity');") && src.includes("if (lsDisableSpliceDiscontinuity === 'true') {"));
+            assert.ok(src.replace(/\s+/g, ' ').includes("} else if (lsDisableSpliceDiscontinuity === 'false') { DisableSpliceDiscontinuity = false;"), 'twitchAdSolutions_disableSpliceDiscontinuity=false must turn the splice on');
             const si = workerScope(file).streamInfo();
             assert.deepStrictEqual([si.SpliceIdentity, si.SpliceCount, si.SpliceMinimumTime, si.SpliceLastEndTime, si.SplicePrefetchUrls, Object.keys(si.SpliceKeys), si.SpliceSwitchAt, si.SpliceResetAt], [null, 0, 0, 0, [], [], 0, 0]);
             // The function reads nothing but its arguments and console.

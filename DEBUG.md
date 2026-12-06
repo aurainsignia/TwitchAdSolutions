@@ -463,7 +463,7 @@ Refresh the page after changing settings.
 
 ## Fork build (aurainsignia): vaft-testing 715.1.0
 
-This fork's `vaft_testing.user.js` is ryanbr's vaft-testing 715.0.47 plus four features of its own. Everything above applies to it unchanged. Each fork feature has its own switch, so one can be turned off on its own to see whether it is involved in a problem. The release scripts (`vaft.user.js`, `vaft-ublock-origin.js`) carry none of this.
+This fork's `vaft_testing.user.js` is ryanbr's vaft-testing 715.0.47 plus four features of its own. Everything above applies to it unchanged. Each fork feature has its own switch, so one can be turned off on its own to see whether it is involved in a problem. The playlist splice is **off by default** in 715.1.0 (its `Playlist splice` lines only appear once it is turned on); the other three are on. The release scripts (`vaft.user.js`, `vaft-ublock-origin.js`) carry none of this.
 
 | Console message | Meaning |
 |---|---|
@@ -484,8 +484,10 @@ This fork's `vaft_testing.user.js` is ryanbr's vaft-testing 715.0.47 plus four f
 | `[AV TRACE] (main) video timestampOffset 5.000 → 7.500 (Δ 2.500s)` / `[AV TRACE] (main) t=… video [..] audio [..] A−V skew: …` | What the player did with its buffers during a break and for 30s after it. Type `avSyncMark()` in the console when audio and video drift apart, to mark the moment in the log |
 
 ```js
-// Serve playlists at a source switch exactly as upstream does: nothing trimmed, no DISCONTINUITY added
-localStorage.setItem('twitchAdSolutions_disableSpliceDiscontinuity', 'true');
+// Turn the playlist splice ON (off by default): trim already-served segments at a source switch and mark it with DISCONTINUITY
+localStorage.setItem('twitchAdSolutions_disableSpliceDiscontinuity', 'false');
+// ...and back to the default (served exactly as upstream does: nothing trimmed, no DISCONTINUITY added)
+localStorage.removeItem('twitchAdSolutions_disableSpliceDiscontinuity');
 
 // Treat every pause on a visible tab as the user's again (no ad-owned resume)
 localStorage.setItem('twitchAdSolutions_disableAdOwnedResume', 'true');
@@ -497,4 +499,4 @@ localStorage.setItem('twitchAdSolutions_keep7tvCompressor', 'false');
 localStorage.setItem('twitchAdSolutions_avSyncTrace', 'false');
 ```
 
-A black screen or frozen picture on a midroll: set `twitchAdSolutions_disableSpliceDiscontinuity` to `true` first and reload the page. It is the only fork feature that changes what the player is given to play. If the problem stays, it is not the splice, and the log is worth sending upstream as well.
+A black screen or frozen picture on a midroll: if you turned the splice on, remove `twitchAdSolutions_disableSpliceDiscontinuity` first and reload the page. It is the only fork feature that changes what the player is given to play. With it off (the default) the playlists are upstream's, so a black screen that stays is worth reporting upstream as well.
