@@ -460,3 +460,40 @@ localStorage.setItem('twitchAdSolutions_hideAdOverlay', 'true');
 ```
 
 Refresh the page after changing settings.
+
+## Fork build (aurainsignia): vaft-testing 715.1.0
+
+This fork's `vaft_testing.user.js` is ryanbr's vaft-testing 715.0.47 plus four features of its own. Everything above applies to it unchanged. Each fork feature has its own switch, so one can be turned off on its own to see whether it is involved in a problem. The release scripts (`vaft.user.js`, `vaft-ublock-origin.js`) carry none of this.
+
+| Console message | Meaning |
+|---|---|
+| `Player paused during an ad break with no user interaction — ad-owned pause, resuming through the player (1/3 this break, 180ms check)` | Twitch's own ad-transition pause (no click or key within 1.2s), resumed where it happened through Twitch's player, checked 180ms and 650ms after the pause. `right after an ad break` and `at ad start` are the same check inside the 15s after a break and just after an ad is detected. At most 3 resumes per break. Only on a visible tab: on a hidden tab upstream's background resume handles the pause |
+| `Twitch paused the player during an ad break again after 3 resumes this break — leaving it until the break ends (ad-end edge / post-break watchdog)` | Twitch kept pausing after each resume. The pause is left for the resume at the end of the break. If this shows on most midrolls, report it with the lines above it |
+| `Pause Nms before ad detection had no user interaction — treating it as the ad transition pause, not user intent` / `… but is older than the 5000ms ad-transition window — keeping it as user intent` | Twitch can pause for a midroll a few seconds before the ad shows up in a playlist. A pause with no interaction up to 5s before detection is taken as Twitch's and resumed. An older one stays a user pause: unpause by hand if it was not yours |
+| `Player still paused after the ad break and the pause did not come from the user — resuming` | The resume at the end of the break (`(watchdog)`: its retries, at most 3, 1.5s apart). Not run for 3.5s after a player reload, which resumes on its own |
+| `Post-break resume watchdog: player still paused after 3 resume attempts — giving up until the next break or a user action` | The browser or Twitch refused every resume. Look for a `play() rejected` line above it, and click play |
+| `Playlist splice #N native → backup:embed: skipped K already-served segment(s) (new source picks up +Xms from the served edge), DISCONTINUITY before seq S (window A-B, 1920x1080)` | The playlist handed to the player changed source (native → backup, one backup → another, or backup → native). K segments the player had already been offered were left off the new playlist, and the first one kept is marked with `#EXT-X-DISCONTINUITY`. `+Xms` is how far past the served edge the new source starts; a negative figure is that much overlap, kept so no gap is left. One line per switch |
+| `… the new source has nothing past the served edge yet … — kept that segment only` | The backup's newest segment is no newer than what the player already has. Only that segment is listed until the backup moves on |
+| `… the new source ends Nms behind the served edge — served untrimmed (expect a replay)` | The new source is more than 6s behind, too far to line up. It is served whole, as upstream does |
+| `Playlist splice FAILED — …` | The splice threw. It is off until the page is reloaded and playlists go out as upstream produces them. Please report the line |
+| `7TV Next audio compressor found — its on/off is per <video> element and resets on every player reload; …` | 7TV Next's compressor button is present. 7TV replaces the `<video>` on every player reload once the compressor has touched it and resets the compressor to its "enable by default" setting. vaft remembers your toggle and clicks the button again once 7TV has adopted the new element |
+| `7TV audio compressor was on before a player reload and 7TV reset it on the new <video> — re-enabling it (synthetic click on the 7TV button)` / `… re-enabled after a player reload (click 1)` | The keeper at work. `still off after 3 clicks … toggle it by hand` means 7TV never accepted the click: report it with the lines above |
+| `[AV TRACE] (worker) <channel> <resolution> \| SPLICE native → backup:embed \| prev last seg A ≈ new seq B by PDT (Δseq …, ΔPDT …ms) \|\| window seq …` | Diagnostic only. Each change of the playlist source handed to the player, and where the new timeline picks up. `MEDIA-SEQUENCE went BACKWARDS` or `sequence GAP` in one of these lines is worth reporting |
+| `[AV TRACE] (worker) BLANK_MP4 served #N for …` | An ad segment was answered with a blank segment |
+| `[AV TRACE] (main) video timestampOffset 5.000 → 7.500 (Δ 2.500s)` / `[AV TRACE] (main) t=… video [..] audio [..] A−V skew: …` | What the player did with its buffers during a break and for 30s after it. Type `avSyncMark()` in the console when audio and video drift apart, to mark the moment in the log |
+
+```js
+// Serve playlists at a source switch exactly as upstream does: nothing trimmed, no DISCONTINUITY added
+localStorage.setItem('twitchAdSolutions_disableSpliceDiscontinuity', 'true');
+
+// Treat every pause on a visible tab as the user's again (no ad-owned resume)
+localStorage.setItem('twitchAdSolutions_disableAdOwnedResume', 'true');
+
+// Do not re-enable the 7TV Next audio compressor after player reloads
+localStorage.setItem('twitchAdSolutions_keep7tvCompressor', 'false');
+
+// Silence the [AV TRACE] lines
+localStorage.setItem('twitchAdSolutions_avSyncTrace', 'false');
+```
+
+A black screen or frozen picture on a midroll: set `twitchAdSolutions_disableSpliceDiscontinuity` to `true` first and reload the page. It is the only fork feature that changes what the player is given to play. If the problem stays, it is not the splice, and the log is worth sending upstream as well.

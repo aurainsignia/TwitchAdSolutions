@@ -9491,6 +9491,29 @@ function forkSevenTvKeeper() {
     });
 }
 
+// The fork's header. A userscript manager updates from @updateURL/@downloadURL: left on upstream's
+// address, the next upstream release would silently replace this build with one that has none of
+// the fork's features. An upstream merge rewrites these lines, so they are pinned.
+function forkHeader() {
+    console.log('\n--- fork: userscript header ---');
+    check('fork: the testing userscript updates from the fork, under the same name, on a version above upstream\'s', () => {
+        const src = read('vaft/vaft_testing.user.js');
+        const head = src.slice(0, src.indexOf('// ==/UserScript=='));
+        const url = 'https://github.com/aurainsignia/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js';
+        assert.ok(head.includes('// @updateURL    ' + url + '\n'), '@updateURL');
+        assert.ok(head.includes('// @downloadURL  ' + url + '\n'), '@downloadURL');
+        assert.ok(!/ryanbr\/TwitchAdSolutions\/raw/.test(head), 'an update address still points at upstream');
+        // Same @name and @namespace as the installed copy, so it is updated in place rather than installed beside it.
+        assert.ok(head.includes('// @name         TwitchAdSolutions (vaft-testing)\n') && head.includes('// @namespace    https://github.com/ryanbr/TwitchAdSolutions\n'));
+        // Managers compare version segments numerically: above the fork's last (684.0.0) and upstream's 715.0.47.
+        const v = (head.match(/\/\/ @version\s+(\d+)\.(\d+)\.(\d+)\n/) || []).slice(1).map(Number);
+        assert.ok(v.length === 3 && (v[0] > 715 || (v[0] === 715 && v[1] >= 1)), '@version ' + v.join('.'));
+        const internal = (f) => Number((read(f).match(/\n    const ourTwitchAdSolutionsVersion = (\d+);/) || [])[1]);
+        assert.strictEqual(internal(FORK_FILES[0]), internal(FORK_FILES[1]), 'the pair must carry the same internal version');
+        assert.ok(internal(FORK_FILES[0]) >= 763, 'internal version ' + internal(FORK_FILES[0]));
+    });
+}
+
 asyncChecks.then(() => {
     // Only helpers that were ported verbatim across all four files. Byte-identity is NOT the
     // invariant for the rest: CLAUDE.md describes the pairs as "same logic, different format",
@@ -9577,6 +9600,7 @@ asyncChecks.then(() => {
     forkAdOwnedResume();
     forkSpliceContinuity();
     forkSevenTvKeeper();
+    forkHeader();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
     process.exit(failed > 0 ? 1 : 0);
 });
