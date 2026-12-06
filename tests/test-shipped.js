@@ -1102,6 +1102,9 @@ const asyncChecks = (async () => {
             removeClientSideAdSlotMarkers: (t) => t,
             M3U8Whitelist: new Set(['https://x/v/a.m3u8']),
             stripAdSegments: () => { throw new ReferenceError('getDeclaredAdWindow is not defined'); },
+            // Fork build (testing pair only): the playlist site also traces the served playlist.
+            // Unused names are harmless to the other files, which never read them.
+            AvSyncTrace: true, AvTraceFailed: false, StreamInfosByUrl: {}, traceM3u8Splice: () => {},
         }, over || {});
         const failLines = (logs) => logs.filter((l) => l.includes('Playlist processing failed')).length;
         const results = [];
@@ -1145,7 +1148,50 @@ const asyncChecks = (async () => {
         const seg = await settle(hooked('strip/strip.user.js', env([], {
             AdSegmentCache: new Map([[segUrl, 1]]),
             __realFetch: async (u) => { if (String(u).startsWith('data:')) { throw new TypeError('data: blocked'); } return new Response('AD MEDIA'); } }))(segUrl));
+        // Fork build: the A/V sync trace sits on the playlist site of the testing pair. It gets the
+        // source of THIS request's playlist (processM3U8 fills in the object it was handed), and a
+        // trace that throws must never cost the player its playlist.
+        const traceResults = [];
+        for (const file of VAFT.filter((f) => f.includes('testing'))) {
+            const r = { file };
+            try {
+                const seen = [];
+                let logs = [];
+                const out = await settle(hooked(file, env(logs, {
+                    processM3U8: async (u, t, f, served) => { served.kind = 'backup:embed'; return 'PROCESSED'; },
+                    traceM3u8Splice: (u, text, si, kind) => { seen.push([u, text, kind]); } }))('https://x/v/a.m3u8'));
+                r.traced = seen;
+                r.tracedOutcome = out === 'HANG' ? 'HANG' : out.rejected ? 'REJECTED' : await out.text();
+                logs = [];
+                const fx = hooked(file, env(logs, { processM3U8: async () => 'PROCESSED', traceM3u8Splice: () => { throw new Error('trace broke'); } }));
+                const outs = [];
+                for (let i = 0; i < 3; i++) { const o = await settle(fx('https://x/v/a.m3u8')); outs.push(o === 'HANG' ? 'HANG' : o.rejected ? 'REJECTED' : await o.text()); }
+                r.throwOuts = outs;
+                r.throwLogs = logs.filter((l) => l.includes('[AV TRACE]') && l.includes('trace FAILED')).length;
+                r.failLogs = failLines(logs);
+                logs = [];
+                let calls = 0;
+                await settle(hooked(file, env(logs, { AvSyncTrace: false, processM3U8: async () => 'PROCESSED', traceM3u8Splice: () => { calls++; } }))('https://x/v/a.m3u8'));
+                r.offCalls = calls;
+            } catch (err) { r.error = err; }
+            traceResults.push(r);
+        }
         process.removeListener('unhandledRejection', onUnhandled);
+        for (const r of traceResults) {
+            check(r.file + ': the A/V trace is handed the served playlist and the source processM3U8 reported for that request', () => {
+                assert.ok(!r.error, 'harness error: ' + (r.error && r.error.message));
+                assert.deepStrictEqual(r.traced, [['https://x/v/a.m3u8', 'PROCESSED', 'backup:embed']]);
+                assert.strictEqual(r.tracedOutcome, 'PROCESSED');
+            });
+            check(r.file + ': a trace that throws is reported once and the playlist is served regardless', () => {
+                assert.deepStrictEqual(r.throwOuts, ['PROCESSED', 'PROCESSED', 'PROCESSED']);
+                assert.strictEqual(r.throwLogs, 1, 'expected one [AV TRACE] failure line for 3 failures, got ' + r.throwLogs);
+                assert.strictEqual(r.failLogs, 0, 'a trace failure must not be reported as a playlist processing failure');
+            });
+            check(r.file + ': with twitchAdSolutions_avSyncTrace off the playlist site does not trace', () => {
+                assert.strictEqual(r.offCalls, 0);
+            });
+        }
 
         for (const r of results) {
             check(r.file + ': a playlist that fails processing is served unmodified, not hung', () => {
@@ -8133,6 +8179,168 @@ function prerollOnlyGate() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Fork build (aurainsignia): features carried on top of ryanbr's testing pair. Only the testing
+// pair has them, so every check below runs on those two files and on nothing else.
+const FORK_FILES = VAFT.filter((f) => f.includes('testing'));
+const blobFunctionList = (src) => [...src.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)\.toString\(\)\}/g)].map((m) => m[1]);
+
+// A/V sync trace: a diagnostic, so what matters is that it cannot affect playback (it only reads
+// the playlist it is handed, and its MSE wrappers call straight through) and that what it reports
+// is true.
+function forkAvTrace() {
+    console.log('\n--- fork: A/V sync trace ---');
+    const PL = (seq, segs, extra) => '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' + seq + '\n' + (extra || '')
+        + segs.map((s) => '#EXT-X-PROGRAM-DATE-TIME:' + new Date(s.t).toISOString() + '\n#EXTINF:2.000,' + (s.ad ? 'DCM|1' : 'live') + '\n' + s.u).join('\n') + '\n';
+    const T0 = Date.parse('2026-12-02T06:00:00.000Z');
+    const run = (file) => {
+        const logs = [];
+        const cache = new Map();
+        const fn = new Function('AdSegmentCache', 'console', extractFunction(file, 'traceM3u8Splice') + '\nreturn traceM3u8Splice;')(cache, { log: (m) => logs.push(String(m)) });
+        const si = new Function(extractFunction(file, 'createStreamInfo') + '\nreturn createStreamInfo;')()('chan', '#EXTM3U', '');
+        return { fn, logs, cache, si };
+    };
+    for (const file of FORK_FILES) {
+        check(file + ': trace reports a source change with where the new timeline picks up, and nothing on a quiet poll', () => {
+            const t = run(file);
+            const native = PL(100, [0, 1, 2].map((i) => ({ t: T0 + i * 2000, u: 'n' + i + '.ts' })));
+            t.fn('u', native, t.si, 'native');
+            t.fn('u', PL(101, [1, 2, 3].map((i) => ({ t: T0 + i * 2000, u: 'n' + i + '.ts' }))), t.si, 'native');
+            assert.deepStrictEqual(t.logs, [], 'a sliding native window is not an event');
+            t.si.IsShowingAd = true;
+            t.fn('u', PL(7, [0, 1, 2].map((i) => ({ t: T0 + 4000 + i * 2000 + 300, u: 'b' + i + '.ts' }))), t.si, 'backup:embed');
+            assert.strictEqual(t.logs.length, 1, t.logs.join('\n'));
+            assert.ok(t.logs[0].startsWith('[AV TRACE] (worker) chan '), t.logs[0]);
+            assert.ok(t.logs[0].includes('SPLICE native → backup:embed'), t.logs[0]);
+            assert.ok(t.logs[0].includes('prev last seg 103 ≈ new seq 8 by PDT (Δseq -95, ΔPDT 300ms)'), 'the nearest backup segment starts 300ms after the last native one: ' + t.logs[0]);
+            assert.ok(t.logs[0].includes('MEDIA-SEQUENCE went BACKWARDS 101 → 7'), t.logs[0]);
+            assert.ok(t.logs[0].includes('src backup:embed'), t.logs[0]);
+        });
+        check(file + ': trace reports blank-backed segments, discontinuity tags and a remapped sequence number only inside the break window', () => {
+            const t = run(file);
+            const a = PL(50, [0, 1].map((i) => ({ t: T0 + i * 2000, u: 's' + i + '.ts' })));
+            const b = PL(50, [{ t: T0 + 500, u: 'other.ts' }, { t: T0 + 2500, u: 's1.ts', ad: true }], '#EXT-X-DISCONTINUITY-SEQUENCE:3\n#EXT-X-DISCONTINUITY\n');
+            t.fn('u', a, t.si, 'native');
+            t.cache.set('s1.ts', 1);
+            t.fn('u', b, t.si, 'native');
+            assert.deepStrictEqual(t.logs, [], 'outside a break and its 30s tail nothing is logged without a source change');
+            const t2 = run(file);
+            t2.fn('u', a, t2.si, 'native');
+            t2.cache.set('s1.ts', 1);
+            t2.si.TraceUntil = Date.now() + 30000;
+            t2.fn('u', b, t2.si, 'native');
+            assert.strictEqual(t2.logs.length, 1, t2.logs.join('\n'));
+            for (const part of ['1 overlapping seq(s) now point at different segment URLs', 'PDT for the same seq shifted 500ms', 'BLANK_MP4-backed segs in window 0 → 1', 'DISCONTINUITY tags 0 → 1 (disc-seq 3)', '1/2 live, 1 blank']) {
+                assert.ok(t2.logs[0].includes(part), part + ' missing from: ' + t2.logs[0]);
+            }
+        });
+        check(file + ': trace never throws on a playlist it cannot read and keeps no state for it', () => {
+            const t = run(file);
+            for (const text of ['', '#EXTM3U\n', '#EXTM3U\n#EXTINF:2.000,live\nx.ts\n', undefined, null, 42]) { t.fn('u', text, t.si, 'native'); }
+            t.fn('u', PL(1, [{ t: T0, u: 'a.ts' }]), undefined, 'native');
+            assert.deepStrictEqual(t.logs, []);
+            assert.deepStrictEqual(Object.keys(t.si.TraceState), []);
+        });
+        check(file + ': the MSE wrappers call straight through, report as native code, and log only while a break is active', () => {
+            const logs = [];
+            const hook = new Function('console', 'setInterval', extractFunction(file, 'hookAvSyncTrace') + '\nreturn hookAvSyncTrace;');
+            const calls = [];
+            let offset = 0;
+            function SourceBuffer() {}
+            SourceBuffer.prototype.remove = function(a, b) { calls.push(['remove', this, a, b]); return 'removed'; };
+            Object.defineProperty(SourceBuffer.prototype, 'timestampOffset', { configurable: true, enumerable: true, get() { return offset; }, set(v) { offset = v; } });
+            function MediaSource() { this.readyState = 'open'; }
+            MediaSource.prototype.addSourceBuffer = function(mime) { calls.push(['add', this, mime]); const sb = new SourceBuffer(); sb.buffered = { length: 1, start: () => 10, end: () => 20 }; sb.mode = 'segments'; return sb; };
+            const scope = { MediaSource, SourceBuffer };
+            let active = false;
+            const timers = [];
+            const h = hook({ log: (m) => logs.push(String(m)) }, (fn, ms) => { timers.push([fn, ms]); return 1; });
+            h(scope, 'main', () => active, () => ({ currentTime: 15, getVideoPlaybackQuality: () => ({ droppedVideoFrames: 2, totalVideoFrames: 900 }) }));
+            h(scope, 'main', () => active, () => null);
+            assert.strictEqual(timers.length, 1, 'hooking twice must not wrap twice');
+            assert.strictEqual(timers[0][1], 2000);
+            const ms = new scope.MediaSource();
+            const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.4d402a"');
+            const ab = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+            assert.ok(sb instanceof SourceBuffer && ab instanceof SourceBuffer, 'addSourceBuffer must return the real buffer');
+            assert.deepStrictEqual(calls.map((c) => c[0] + ':' + (c[2] || '')), ['add:video/mp4; codecs="avc1.4d402a"', 'add:audio/mp4; codecs="mp4a.40.2"']);
+            assert.strictEqual(sb.remove(1, 2), 'removed');
+            assert.deepStrictEqual(calls[2].slice(0, 4), ['remove', sb, 1, 2]);
+            sb.timestampOffset = 5;
+            assert.strictEqual(offset, 5, 'the setter must reach the real property');
+            assert.strictEqual(sb.timestampOffset, 5);
+            assert.ok(!logs.some((l) => l.includes('remove(') || l.includes('timestampOffset')), 'nothing but the buffer announcements is logged outside a break: ' + logs.join(' | '));
+            assert.strictEqual(logs.filter((l) => l.includes('SourceBuffer added')).length, 2);
+            timers[0][0]();
+            assert.ok(!logs.some((l) => l.includes('t=')), 'no sampling outside a break');
+            active = true;
+            sb.timestampOffset = 7.5;
+            sb.remove(3, 4);
+            timers[0][0]();
+            assert.ok(logs.some((l) => l === '[AV TRACE] (main) video timestampOffset 5.000 → 7.500 (Δ 2.500s)'), logs.join(' | '));
+            assert.ok(logs.some((l) => l === '[AV TRACE] (main) video remove(3.000, 4.000)'), logs.join(' | '));
+            const sampleLine = logs.find((l) => l.includes('t=15.000'));
+            assert.ok(sampleLine && sampleLine.includes('video [10.000-20.000]') && sampleLine.includes('audio [10.000-20.000]') && sampleLine.includes('A−V skew: start 0.000s, end 0.000s') && sampleLine.includes('dropped 2/900'), String(sampleLine));
+            assert.strictEqual(String(scope.MediaSource.prototype.addSourceBuffer), 'function addSourceBuffer() { [native code] }');
+            assert.strictEqual(String(scope.SourceBuffer.prototype.remove), 'function remove() { [native code] }');
+            assert.strictEqual(typeof scope.__tasAvTraceSample, 'function', 'avSyncMark() needs the sampler');
+            // A scope without MSE (a worker on a browser that keeps MSE on the main thread) is left alone.
+            const bare = {};
+            h(bare, 'worker', () => true, null);
+            assert.deepStrictEqual(Object.keys(bare), []);
+            assert.strictEqual(timers.length, 1);
+        });
+        check(file + ': the strip path labels a native snapshot and a recovery replay on the request that got them', () => {
+            const w = workerScope(file);
+            const si = w.streamInfo();
+            const AD_ONLY = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:20\n#EXT-X-DATERANGE:ID="x",CLASS="twitch-stitched-ad",START-DATE="2026-12-02T06:00:00.000Z",DURATION=30.0\n#EXTINF:2.000,DCM|1\nad1.ts\n';
+            si.LastCleanNativeM3U8 = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:19\n#EXTINF:2.000,live\nlive1.ts\n';
+            si.LastCleanNativePlaylistAt = Date.now();
+            const a = { kind: 'backup:site' };
+            assert.strictEqual(w.stripAdSegments(AD_ONLY, false, si, false, a), si.LastCleanNativeM3U8);
+            assert.strictEqual(a.kind, 'native-snapshot(during backup:site)');
+            si.LastCleanNativePlaylistAt = Date.now() - 60000;
+            si.RecoverySegments = [{ extinf: '#EXTINF:2.000,live', url: 'live0.ts' }];
+            si.RecoverySegmentsAt = Date.now();
+            si.RecoveryStartSeq = 18;
+            const b = { kind: 'native' };
+            const out = w.stripAdSegments(AD_ONLY, false, si, false, b);
+            assert.ok(out.includes('live0.ts'), 'recovery segment not replayed');
+            assert.strictEqual(b.kind, 'recovery-replay(native)');
+            const c = { kind: 'native' };
+            w.stripAdSegments('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:21\n#EXTINF:2.000,live\nlive2.ts\n#EXTINF:2.000,DCM|1\nad2.ts\n', false, si, false, c);
+            assert.strictEqual(c.kind, 'native', 'an ordinary strip leaves the source as it was');
+            // The callers that pass no object (tests, tools) are unaffected.
+            assert.strictEqual(typeof w.stripAdSegments(AD_ONLY, false, si), 'string');
+        });
+        check(file + ': the trace is wired into the blob, the worker inbox, the break teardown and the console helper', () => {
+            const src = read(file);
+            const listed = blobFunctionList(src);
+            assert.ok(listed.includes('traceM3u8Splice') && listed.includes('hookAvSyncTrace'), 'both trace functions must be serialized into the worker');
+            const body = blobBody(src);
+            assert.ok(body.includes('AvSyncTrace = ${AvSyncTrace};'), 'the flag must reach the worker');
+            assert.ok(body.includes("e.data.key == 'AvSyncMark'") && body.includes("hookAvSyncTrace(self, 'worker'"), 'worker-side mark handler and MSE hook');
+            const pm = extractFunction(file, 'processM3U8');
+            assert.ok(pm.startsWith('    async function processM3U8(url, textStr, realFetch, served) {'));
+            const commit = pm.indexOf('streamInfo.LastCommittedBackupPlayerType = backupPlayerType;');
+            assert.ok(commit > 0 && pm.slice(commit, commit + 200).includes("if (served) { served.kind = 'backup:' + backupPlayerType; }"), 'the commit must label the request it serves');
+            assert.strictEqual((pm.match(/stripAdSegments\([^\n]*, served\)/g) || []).length, 4, 'all four strip calls pass the request object');
+            assert.strictEqual((pm.match(/\bstripAdSegments\(/g) || []).length, 4);
+            assert.ok(pm.includes('streamInfo.TraceUntil = Date.now() + 30000;'));
+            const decl = new Function(extractFunction(file, 'declareOptions') + '\nconst o = {}; declareOptions(o); return o;')();
+            assert.strictEqual(decl.AvSyncTrace, true, 'default on, as on the fork');
+            assert.ok(src.includes("const lsAvSyncTrace = localStorage.getItem('twitchAdSolutions_avSyncTrace');") && src.includes("if (lsAvSyncTrace === 'false') {"));
+            assert.ok(src.includes('window.avSyncMark = (note) => {') && src.includes("postTwitchWorkerMessage('AvSyncMark');"));
+            assert.ok(src.includes("hookAvSyncTrace(window, 'main', () => !!playerBufferState.inAdBreak || Date.now() < (playerBufferState.avTraceUntil || 0), () => getPlayerVideoElement());"));
+        });
+    }
+    check('fork: the release pair carries none of the trace', () => {
+        for (const f of VAFT.filter((x) => !x.includes('testing'))) {
+            assert.ok(!/AvSyncTrace|traceM3u8Splice|hookAvSyncTrace|\[AV TRACE\]/.test(read(f)), f);
+        }
+    });
+}
+
 asyncChecks.then(() => {
     // Only helpers that were ported verbatim across all four files. Byte-identity is NOT the
     // invariant for the rest: CLAUDE.md describes the pairs as "same logic, different format",
@@ -8215,6 +8423,7 @@ asyncChecks.then(() => {
     stripFetchHook();
     braveFixMatching();
     driftGuard();
+    forkAvTrace();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
     process.exit(failed > 0 ? 1 : 0);
 });
