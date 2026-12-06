@@ -8930,7 +8930,7 @@ function forkSpliceContinuity() {
 
     for (const file of FORK_FILES) {
         check(file + ': native → backup → native over every capture: MEDIA-SEQUENCE never goes back, and one DISCONTINUITY per switch', () => {
-            let switches = 0, trimmedPolls = 0, droppedSegments = 0, runs = 0, releasedThenCut = 0, truthChecked = 0, marksInserted = 0;
+            let switches = 0, trimmedPolls = 0, droppedSegments = 0, runs = 0, releasedThenCut = 0, truthChecked = 0, marksInserted = 0, sourceStepsBack = 0, lateRepeats = 0;
             for (const name of fixtures) {
                 const polls = mainSessionPolls(require('./fixtures/' + name).mediaPolls);
                 // What Twitch numbers each primary segment once it has released the ad block itself.
@@ -8953,10 +8953,18 @@ function forkSpliceContinuity() {
                         assert.ok(seqOf(r.on) >= seqOf(r.off), at + 'the splice lowered MEDIA-SEQUENCE ' + seqOf(r.off) + ' -> ' + seqOf(r.on));
                         // The first playlist of the new source opens on exactly one DISCONTINUITY, the splice's or Twitch's own.
                         if (switched) { assert.strictEqual(on[0].disc, 1, at + on[0].disc + ' DISCONTINUITY tags ahead of the first segment after a switch'); opened.add(r.src + ' ' + on[0].url); }
-                        // Only steps the capture itself does not make (midroll-pageopen has one poll recorded out of order).
+                        // Within a source MEDIA-SEQUENCE never goes back, unless the source itself did
+                        // (midroll-pageopen has one poll recorded out of order), and then by no more than the source.
                         const p = prev[r.src];
-                        if (p && seqOf(r.off) >= p.off) { assert.ok(seqOf(r.on) >= p.on, at + 'MEDIA-SEQUENCE went back ' + p.on + ' -> ' + seqOf(r.on)); }
-                        prev[r.src] = { off: seqOf(r.off), on: seqOf(r.on) };
+                        if (p) {
+                            const sourceStep = Math.min(0, seqOf(r.off) - p.off);
+                            if (sourceStep < 0) { sourceStepsBack++; }
+                            assert.ok(seqOf(r.on) - p.on >= sourceStep, at + 'MEDIA-SEQUENCE went back ' + p.on + ' -> ' + seqOf(r.on) + ' where the source went ' + p.off + ' -> ' + seqOf(r.off));
+                        }
+                        // A late answer from before the cut: the playlist served last, again. Checked when it was first served.
+                        const repeated = !!p && r.on === p.text && r.on !== r.off && seqOf(r.off) < p.off;
+                        prev[r.src] = { off: seqOf(r.off), on: seqOf(r.on), text: r.on };
+                        if (repeated) { lateRepeats++; assert.ok(!switched, at + 'a repeat at a switch'); return; }
                         // What is served is the tail of what upstream produced, every segment on the number it had.
                         assert.deepStrictEqual(on.map((s) => s.seq + ' ' + s.url), off.slice(off.length - on.length).map((s) => s.seq + ' ' + s.url), at + 'not the tail of the unspliced playlist');
                         // The primary's segments are on the primary's own numbers, whatever the early release, its
@@ -8991,6 +8999,7 @@ function forkSpliceContinuity() {
             assert.ok(runs === fixtures.length * 5 && switches >= 90 && marksInserted >= 800, runs + ' runs, ' + switches + ' switches, ' + marksInserted + ' marked playlists');
             assert.ok(trimmedPolls >= 400 && droppedSegments >= 2500, trimmedPolls + ' polls cut, ' + droppedSegments + ' segments dropped');
             assert.ok(releasedThenCut >= 80 && truthChecked >= 5000, releasedThenCut + ' polls cut after an early release, ' + truthChecked + ' primary segments checked against Twitch');
+            assert.ok(sourceStepsBack >= 1 && lateRepeats >= 1, sourceStepsBack + ' steps back made by a source, ' + lateRepeats + ' answered with the last served playlist');
         });
         check(file + ': the cut is sticky -- the poll after a switch does not go back by what was dropped (the fork\'s v682 did)', () => {
             const c = ctx(file);
@@ -9226,6 +9235,33 @@ function forkSpliceContinuity() {
             const back = backup(30, 15);
             assert.strictEqual(c.viaBackup(back), back);
             assert.strictEqual(seqOf(c.viaBackup(backup(47, 15))), 55, 'and the cut is still in force afterwards');
+        });
+        check(file + ': a late answer from before the cut gets the last served playlist again, not a step back by everything the cut dropped', () => {
+            const c = ctx(file);
+            c.viaNative(native(100, 15));
+            const first = c.viaBackup(backup(38, 15));
+            assert.deepStrictEqual([seqOf(first), segsOf(first).length, tags(first)], [52, 1, [52]]);
+            const edge = c.si.SpliceLastEndTime;
+            // The same source, one segment stale. Served as it came: seq 37, 15 back where the source went back 1.
+            const late = c.viaBackup(backup(37, 15));
+            assert.strictEqual(late, first, 'the last served playlist again');
+            assert.strictEqual(c.si.SpliceLastEndTime, edge, 'a repeated playlist offers nothing new');
+            assert.ok(c.logs.some((l) => l.includes('backup:embed answered late, from before the cut (window 37-51, cut at seq 52)') && l.includes('(1/4)')), c.logs.join(' // '));
+            // The source catches up: the cut and its mark are where they were.
+            const next = c.viaBackup(backup(39, 15));
+            assert.deepStrictEqual([seqOf(next), segsOf(next).length, tags(next)], [52, 2, [52]]);
+            // A source that stays behind: 4 repeats, then it goes out as upstream serves it, never a frozen playlist for good.
+            const stale = backup(37, 15);
+            for (let i = 1; i <= 4; i++) { assert.strictEqual(c.viaBackup(stale), next, 'repeat ' + i); }
+            assert.strictEqual(c.viaBackup(stale), stale, 'the fifth late answer in a row goes out as it came');
+            assert.strictEqual(c.viaBackup(stale), stale, 'and so does the sixth');
+            // A good poll starts the count again, and the cut is still where it was.
+            const again = c.viaBackup(backup(40, 15));
+            assert.deepStrictEqual([seqOf(again), segsOf(again).length, tags(again)], [52, 3, [52]]);
+            assert.strictEqual(c.viaBackup(stale), again, 'the count starts again after a good poll');
+            // No overlap with its last window: the source renumbered, and nothing is held back.
+            const renumbered = backup(10, 15);
+            assert.strictEqual(c.viaBackup(renumbered), renumbered);
         });
         check(file + ': TriggeredPlayerReload clears the splice state of every stream and stamps the reset', () => {
             const src = read(file);

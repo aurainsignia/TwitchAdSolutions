@@ -1168,6 +1168,7 @@ twitch-videoad.js text/javascript
         if (served.replay || requestedAt < (streamInfo.SpliceResetAt || 0)) { return outputText; }
         const HANDOFF_TOLERANCE_MS = 50;// clock slack: a segment ending within this of the served edge was already offered
         const BEHIND_KEEP_NEWEST_MS = 6000;// a source ending at most this far behind the served edge is cut to its newest segment
+        const LATE_ANSWER_REPEATS = 4;// a source answering from before the cut is given the last served playlist again at most this many polls in a row
         const isOwnTag = (line) => line.startsWith('#EXT-X-PROGRAM-DATE-TIME:') || line === '#EXT-X-DISCONTINUITY' || line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:') || line.startsWith('#EXT-X-BYTERANGE:') || line.startsWith('#EXT-X-GAP');
         const isSegmentLine = (line) => isOwnTag(line) || line.startsWith('#EXTINF:') || line.startsWith('#EXT-X-PART:') || line.startsWith('#EXT-X-PRELOAD-HINT:') || line.startsWith('#EXT-X-TWITCH-PREFETCH');
         const numberAfterColon = (line) => parseFloat(line.substring(line.indexOf(':') + 1));
@@ -1375,7 +1376,7 @@ twitch-videoad.js text/javascript
             let boundarySeq = firstSeq + retained;
             // Never before a cut already made in this playlist.
             if (previousFloor > boundarySeq && previousFloor <= lastSeq) { boundarySeq = previousFloor; }
-            state = { epoch: epoch, floorSeq: epoch > 0 ? boundarySeq : previousFloor, tagSeq: tag ? boundarySeq : -1 };
+            state = { epoch: epoch, floorSeq: epoch > 0 ? boundarySeq : previousFloor, tagSeq: tag ? boundarySeq : -1, rawFirstSeq: firstSeq, late: 0, out: null };
             const known = Object.keys(streamInfo.SpliceKeys);
             if (known.length >= 32 && !(key in streamInfo.SpliceKeys)) { delete streamInfo.SpliceKeys[known[0]]; }
             streamInfo.SpliceKeys[key] = state;
@@ -1387,8 +1388,19 @@ twitch-videoad.js text/javascript
                     + ' (window ' + Math.max(firstSeq, boundarySeq) + '-' + lastSeq + ', ' + ((streamInfo.Urls && streamInfo.Urls[url] && streamInfo.Urls[url].Resolution) || '?') + ')' + note;
             }
         }
-        // A window wholly before the cut (the source went back): nothing of it can be kept.
-        if (state.floorSeq > lastSeq) { return outputText; }
+        // A window wholly before the cut: nothing of it can be kept. One that still overlaps this
+        // playlist's last window is the same source answering late (a stale edge). Served as it came
+        // it would step MEDIA-SEQUENCE back by everything the cut dropped, not by the source's own
+        // step, so the player is given what it was given last. A window with no overlap (the source
+        // renumbered) or a source that stays behind goes out as it came, as upstream serves it.
+        if (state.floorSeq > lastSeq) {
+            if (typeof state.out === 'string' && lastSeq >= state.rawFirstSeq && state.late < LATE_ANSWER_REPEATS) {
+                state.late++;
+                console.log('[AD DEBUG] Playlist splice: ' + label(identity) + ' answered late, from before the cut (window ' + firstSeq + '-' + lastSeq + ', cut at seq ' + state.floorSeq + ') — repeating the last served playlist (' + state.late + '/' + LATE_ANSWER_REPEATS + ')');
+                return state.out;
+            }
+            return outputText;
+        }
         const drop = Math.max(0, state.floorSeq - firstSeq);
         const tagIndex = (state.tagSeq >= firstSeq + drop && state.tagSeq <= lastSeq) ? state.tagSeq - firstSeq : -1;
         const rebuilt = rebuild(tl, drop, tagIndex);
@@ -1399,7 +1411,10 @@ twitch-videoad.js text/javascript
         if (offeredEnd > (streamInfo.SpliceLastEndTime || 0)) { streamInfo.SpliceLastEndTime = offeredEnd; }
         streamInfo.SplicePrefetchUrls = tl.prefetch;
         if (logLine) { console.log(logLine); }
-        return rebuilt === null ? outputText : rebuilt;
+        state.rawFirstSeq = firstSeq;
+        state.late = 0;
+        state.out = rebuilt === null ? outputText : rebuilt;
+        return state.out;
     }
     // Hook fetch() in the worker scope to intercept m3u8 playlist requests and ad segments
     function hookWorkerFetch() {
