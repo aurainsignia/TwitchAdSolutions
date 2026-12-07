@@ -461,9 +461,9 @@ localStorage.setItem('twitchAdSolutions_hideAdOverlay', 'true');
 
 Refresh the page after changing settings.
 
-## Fork build (aurainsignia): vaft-testing 715.1.0
+## Fork build (aurainsignia): vaft-testing 715.2.0
 
-This fork's `vaft_testing.user.js` is ryanbr's vaft-testing 715.0.47 plus four features of its own. Everything above applies to it unchanged. Each fork feature has its own switch, so one can be turned off on its own to see whether it is involved in a problem. The playlist splice is **off by default** in 715.1.0 (its `Playlist splice` lines only appear once it is turned on); the other three are on. The release scripts (`vaft.user.js`, `vaft-ublock-origin.js`) carry none of this.
+This fork's `vaft_testing.user.js` is ryanbr's vaft-testing 715.0.78 plus four features of its own. Everything above applies to it unchanged. Each fork feature has its own switch, so one can be turned off on its own to see whether it is involved in a problem. The playlist splice is **off by default** in 715.1.0 (its `Playlist splice` lines only appear once it is turned on); the other three are on. The release scripts (`vaft.user.js`, `vaft-ublock-origin.js`) carry none of this.
 
 | Console message | Meaning |
 |---|---|
