@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 812;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 813;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -117,6 +117,7 @@ twitch-videoad.js text/javascript
         scope.SpliceFailed = false;
         scope.KeepSevenTvCompressor = true;// 7TV Next audio compressor keeper (testing, fork build): 7TV's compressor is per <video> and resets to its "enable by default" setting (off) every time the element is replaced, which 7TV itself does on every player setSrc()/load() once the compressor has touched the element. When you had it on, it is re-enabled (a synthetic click on 7TV's own button, at most 3 per reload) after a reload or resume issued here. Never touched when you left it off or turned it off. Default on. Set twitchAdSolutions_keep7tvCompressor=false to turn it OFF.
         scope.AvSyncTrace = true;// A/V sync trace (testing, fork build): [AV TRACE] logs every change of the playlist source handed to the player, BLANK_MP4 substitutions and per-track SourceBuffer ranges / timestampOffset changes during an ad break and for 30s after it. Default on. Set twitchAdSolutions_avSyncTrace=false to silence it. Call avSyncMark() in the console when you notice desync.
+        scope.FieldLog = true;// Field log (testing, fork build): keeps the newest ~150K characters of vaft's [AD DEBUG] lines (page and worker) and, around each ad break and for any visible stall, a once-a-second sample of the <video> (playhead, readyState, frames, buffer, banner) in localStorage twitchAdSolutions_fieldLogData, across reloads. URLs are cut to their host, so no playlist or token is kept. Read it with copy(tasFieldLog()), clear it with tasFieldLogClear(). Default on; set twitchAdSolutions_fieldLog=false to turn it off.
         scope.AvTraceBlankServed = 0;
         scope.AvTraceFailed = false;
         scope.SkipPlayerReloadOnHevc = false;// If true this will skip player reload on streams which have 2k/4k quality (if you enable this and you use the 2k/4k quality setting you'll get error #4000 / #3000 / spinning wheel on chrome based browsers). Despite the name, gates BOTH enhanced families (HEVC and AV1) since v674.
@@ -567,6 +568,7 @@ twitch-videoad.js text/javascript
                     ${traceM3u8Splice.toString()}
                     ${hookAvSyncTrace.toString()}
                     ${alignPlaylistSplice.toString()}
+                    ${installFieldLogRelay.toString()}
                     const workerString = getWasmWorkerJs('${twitchBlobUrl.replaceAll("'", "%27")}');
                     declareOptions(self);
                     ReloadPlayerAfterAd = ${ReloadPlayerAfterAd};
@@ -586,6 +588,7 @@ twitch-videoad.js text/javascript
                     BackupTokensSignedOut = ${BackupTokensSignedOut};
                     CapturePlaylists = ${CapturePlaylists};
                     AvSyncTrace = ${AvSyncTrace};
+                    FieldLog = ${FieldLog};
                     DisableSpliceDiscontinuity = ${DisableSpliceDiscontinuity};
                     ForceAccessTokenPlayerType = ${JSON.stringify(ForceAccessTokenPlayerType)};
                     GQLDeviceID = ${GQLDeviceID ? JSON.stringify(GQLDeviceID) : null};
@@ -593,6 +596,7 @@ twitch-videoad.js text/javascript
                     ClientIntegrityHeader = ${ClientIntegrityHeader ? JSON.stringify(ClientIntegrityHeader) : null};
                     ClientVersion = ${ClientVersion ? JSON.stringify(ClientVersion) : null};
                     ClientSession = ${ClientSession ? JSON.stringify(ClientSession) : null};
+                    if (FieldLog) { installFieldLogRelay(self); }
                     self.addEventListener('message', function(e) {
                         if (e.data.key == 'UpdateClientVersion') {
                             ClientVersion = e.data.value;
@@ -893,6 +897,10 @@ twitch-videoad.js text/javascript
                     if (e.data && e.data.key === 'EarlyReleaseReloadSkipped') {
                         playerBufferState.skippedReloadCheckUntil = Date.now() + SkippedReloadCheckWindowMs;
                     }
+                });
+                // Field log (fork build): the worker's [AD DEBUG] lines, relayed by installFieldLogRelay.
+                this.addEventListener('message', (e) => {
+                    if (e.data && e.data.key === 'TasFieldLog') { fieldLogAppend('worker', e.data.line); }
                 });
                 this.addEventListener('message', async event => {
                     if (event.data.key == 'FetchRequest') {
@@ -5740,6 +5748,237 @@ twitch-videoad.js text/javascript
     // it. Field logs (2026-12-07, release v193 and v194) reported a stopped stream with no vaft line;
     // those were freezes (see noteFrozenPicture), but a real pause was equally invisible: nothing
     // showed who paused it, when, or whether the page was hidden. Capped (first 20, then every 20th); never throws.
+    // Play-loop guard (testing, fork build 715.3.1). A play() on the <video> itself goes through Twitch's
+    // player instead while the element has never played (played.length 0, as after a hard reload).
+    // Twitch's playback monitor takes a play event it did not start as a "native play call": it pauses
+    // the element and plays it again through captureGesture. On an element that has never played, that
+    // calls play() and pause() on it once more, and then the monitor clears its own "this play is mine"
+    // flag (onVideoPlay ends with playAttempt = false). In Firefox the next play event therefore reads
+    // as native too, and the loop runs until the element plays a frame, which it never gets the chance
+    // to do. Measured 2026-12-10 on klean in Firefox 161: after vaft's post-reload resume played the
+    // element directly, about 5,800 pause/play cycles a second, a picture frozen through the ad, and
+    // after it, 59 of 60s frozen until the page was left. Chrome does not loop. The player's own play()
+    // marks the play as its own, so it ends in one turn.
+    function playVideoElement(video, context) {
+        try {
+            if (video && video.played && video.played.length === 0) {
+                const player = getPlayerAndState()?.player;
+                if (player && typeof player.play === 'function') {
+                    return playPlayer(player, context + ' (through the player: the element has not played yet)');
+                }
+            }
+        } catch {}
+        return playPlayer(video, context);
+    }
+    // The same loop's safety net, whatever starts it (another extension, a path not routed above). Play
+    // events are counted at the window in the capture phase, which runs before Twitch's listener on the
+    // element. At 40 on one element within a second while it has never played, they are kept from
+    // Twitch's listener for 300ms, which ends the loop (each turn is started by one), and the player is
+    // then resumed through its own play(). Nothing in normal playback comes near 40 play events a second.
+    const playLoopState = { el: null, windowStart: 0, count: 0, blockUntil: 0, breaks: 0 };
+    function initPlayLoopBreaker() {
+        window.addEventListener('play', (e) => {
+            try {
+                const v = e.target;
+                if (!v || typeof v.played !== 'object' || v.tagName !== 'VIDEO') { return; }
+                const now = Date.now();
+                if (v === playLoopState.el && now < playLoopState.blockUntil) {
+                    e.stopImmediatePropagation();
+                    return;
+                }
+                if (v !== playLoopState.el || now - playLoopState.windowStart > 1000) {
+                    playLoopState.el = v;
+                    playLoopState.windowStart = now;
+                    playLoopState.count = 0;
+                }
+                playLoopState.count++;
+                if (playLoopState.count >= 40 && v.played.length === 0) {
+                    const spanMs = now - playLoopState.windowStart;
+                    playLoopState.breaks++;
+                    playLoopState.blockUntil = now + 300;
+                    playLoopState.count = 0;
+                    e.stopImmediatePropagation();
+                    if (playLoopState.breaks <= 5 || playLoopState.breaks % 20 === 0) {
+                        console.log('[AD DEBUG] Twitch\'s player is in a play/pause loop on a <video> that has not played yet (40 play events in ' + spanMs + 'ms, break #' + playLoopState.breaks + ') — keeping play events from it for 300ms, then resuming through the player');
+                    }
+                    setTimeout(() => {
+                        try {
+                            const player = getPlayerAndState()?.player;
+                            if (player && typeof player.play === 'function' && !playerBufferState.userPauseIntent) {
+                                playPlayer(player, 'after breaking a play/pause loop');
+                            }
+                        } catch {}
+                    }, 350);
+                }
+            } catch {}
+        }, true);
+    }
+    // Field log (testing, fork build; twitchAdSolutions_fieldLog, default on). A freeze in the field is
+    // otherwise known only from what the viewer could see: the console is gone by the time anyone asks.
+    // This keeps vaft's [AD DEBUG] lines, page and worker, and a once-a-second <video> sample around each
+    // ad break and through any visible stall, in localStorage twitchAdSolutions_fieldLogData. It is kept
+    // across reloads, capped at FieldLogMaxChars (oldest lines go first), and written at most every 3s
+    // and on pagehide. URLs are cut to their host, so no playlist, segment or token URL is kept.
+    // Serialized into the worker blob — no outer-scope references. The worker has no localStorage, so
+    // it relays its lines to the page, which keeps them (the TasFieldLog listener on the Worker).
+    function installFieldLogRelay(scope) {
+        const realLog = scope.console.log;
+        scope.console.log = function() {
+            try {
+                const first = arguments[0];
+                if (typeof first === 'string' && (first.startsWith('[AD DEBUG]') || first.startsWith('SimulatedAdsDepth') || first.startsWith('AllSegmentsAreAdSegments') || first.startsWith('Ads will leak'))) {
+                    scope.postMessage({ key: 'TasFieldLog', line: first });
+                }
+            } catch {}
+            return realLog.apply(this, arguments);
+        };
+    }
+    const FieldLogKey = 'twitchAdSolutions_fieldLogData';
+    const FieldLogMaxChars = 150000;
+    const fieldLogState = { lines: [], chars: 0, flushTimer: 0, installed: false, repeats: new Map() };
+    function redactFieldLogLine(text) {
+        return String(text).replace(/https?:\/\/[^\s'"<>()]+/g, (m) => {
+            try { return new URL(m).host + '/…'; } catch { return '<url>'; }
+        });
+    }
+    // A line that repeats (the same text but for its numbers, from the same side) within 10s is not kept
+    // again: fieldLogFlushRepeats adds one '×N more' line for it each second instead. In Firefox an ad
+    // the player has nothing to play for can make Twitch's player pause and play the <video> thousands
+    // of times a second, and every 20th pause is logged: kept line by line, that would push the whole
+    // log out within seconds. The [V] samples, [BANNER] changes and page-load headers always go in.
+    function fieldLogAppend(where, text) {
+        if (!fieldLogState.installed) { return; }
+        try {
+            const s = String(text);
+            const now = Date.now();
+            if (!s.startsWith('[V]') && !s.startsWith('[BANNER]') && !s.startsWith('=====')) {
+                const key = where + s.replace(/[0-9]+/g, '#');
+                const seen = fieldLogState.repeats.get(key);
+                if (seen && now - seen.at < 10000) {
+                    seen.n++;
+                    seen.last = s;
+                    seen.at = now;
+                    return;
+                }
+                fieldLogState.repeats.set(key, { at: now, n: 0, last: s, where: where });
+            }
+            fieldLogPush(where, s);
+        } catch {}
+    }
+    function fieldLogPush(where, s) {
+        const d = new Date();
+        const hms = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0') + '.' + Math.floor(d.getMilliseconds() / 100);
+        const line = hms + ' ' + where + ' ' + redactFieldLogLine(s).slice(0, 2000);
+        fieldLogState.lines.push(line);
+        fieldLogState.chars += line.length + 1;
+        while (fieldLogState.chars > FieldLogMaxChars && fieldLogState.lines.length > 1) {
+            fieldLogState.chars -= fieldLogState.lines.shift().length + 1;
+        }
+        if (!fieldLogState.flushTimer) { fieldLogState.flushTimer = setTimeout(fieldLogFlush, 3000); }
+    }
+    function fieldLogFlushRepeats() {
+        const now = Date.now();
+        for (const [key, seen] of fieldLogState.repeats) {
+            if (seen.n > 0) {
+                fieldLogPush(seen.where, '(×' + seen.n + ' more like this, latest: ' + seen.last + ')');
+                seen.n = 0;
+            }
+            if (now - seen.at >= 10000) { fieldLogState.repeats.delete(key); }
+        }
+    }
+    function fieldLogFlush() {
+        if (fieldLogState.flushTimer) { clearTimeout(fieldLogState.flushTimer); }
+        fieldLogState.flushTimer = 0;
+        if (!fieldLogState.installed) { return; }
+        try { fieldLogFlushRepeats(); } catch {}
+        if (fieldLogState.flushTimer) { clearTimeout(fieldLogState.flushTimer); fieldLogState.flushTimer = 0; }
+        try { localStorage.setItem(FieldLogKey, fieldLogState.lines.join('\n')); } catch {}
+    }
+    function initFieldLog() {
+        try {
+            if (localStorage.getItem('twitchAdSolutions_fieldLog') === 'false') {
+                FieldLog = false;
+                return;
+            }
+            const kept = localStorage.getItem(FieldLogKey);
+            if (kept) {
+                fieldLogState.lines = kept.split('\n');
+                fieldLogState.chars = kept.length + 1;
+            }
+        } catch {}
+        fieldLogState.installed = true;
+        const realLog = console.log;
+        console.log = maskAsNative(function() {
+            try {
+                const first = arguments[0];
+                if (typeof first === 'string' && first.startsWith('[AD DEBUG]')) { fieldLogAppend('page  ', first); }
+            } catch {}
+            return realLog.apply(this, arguments);
+        }, 'log');
+        window.addEventListener('pagehide', fieldLogFlush);
+        window.tasFieldLog = () => fieldLogState.lines.join('\n');
+        window.tasFieldLogClear = () => {
+            fieldLogState.lines = [];
+            fieldLogState.chars = 0;
+            try { localStorage.removeItem(FieldLogKey); } catch {}
+        };
+        fieldLogAppend('page  ', '===== ' + new Date().toString().slice(0, 24) + ' — page load ' + location.pathname + ', vaft-testing v' + ourTwitchAdSolutionsVersion);
+        // The sample: every second during an ad break and for 60s after it, and while a visible, unpaused
+        // video shows no new frames (a stall; hidden tabs are skipped, browsers stop decoding there).
+        let last = null;
+        let wasInBreak = false;
+        let breakEndedAt = 0;
+        let stallSince = 0;
+        let lastBanner = '';
+        setInterval(() => {
+            try { fieldLogFlushRepeats(); } catch {}
+            try {
+                const now = Date.now();
+                const banner = (() => {
+                    const o = document.querySelector('.tas-adblock-overlay');
+                    return o && o.style.display !== 'none' ? (o.textContent || '').trim() : '';
+                })();
+                if (banner !== lastBanner) {
+                    fieldLogAppend('page  ', '[BANNER] ' + (banner ? '"' + banner + '"' : 'hidden'));
+                    lastBanner = banner;
+                }
+                const inBreak = !!playerBufferState.inAdBreak;
+                if (wasInBreak && !inBreak) { breakEndedAt = now; }
+                wasInBreak = inBreak;
+                const v = getPlayerVideoElement();
+                if (!v) { last = null; return; }
+                const q = typeof v.getVideoPlaybackQuality === 'function' ? v.getVideoPlaybackQuality() : null;
+                const frames = q ? q.totalVideoFrames : 0;
+                const hidden = isDocumentHidden();
+                let ahead = 0;
+                for (let i = 0; i < v.buffered.length; i++) {
+                    if (v.buffered.start(i) <= v.currentTime + 0.1 && v.buffered.end(i) > v.currentTime) { ahead = v.buffered.end(i) - v.currentTime; }
+                }
+                const newFrames = last && last.el === v ? frames - last.frames : null;
+                const stuck = !hidden && !v.paused && newFrames !== null && newFrames <= 0;
+                let ps = '';
+                try {
+                    const p = playerForMonitoringBuffering && playerForMonitoringBuffering.player;
+                    if (p && typeof p.getState === 'function') { ps = ' ps=' + p.getState(); }
+                } catch {}
+                const sample = 't=' + (Number(v.currentTime) || 0).toFixed(1) + ' rs=' + v.readyState + (v.paused ? ' PAUSED' : '') + ' f+' + (newFrames === null ? '?' : newFrames)
+                    + ' ahead=' + ahead.toFixed(1) + ' h=' + v.videoHeight + (v.muted ? ' muted' : '') + (hidden ? ' hidden' : '') + ps + (last && last.el !== v ? ' NEW-ELEMENT' : '');
+                const near = inBreak || (breakEndedAt && now - breakEndedAt < 60000);
+                if (stuck && !stallSince) { stallSince = now; }
+                if (near) {
+                    fieldLogAppend('page  ', '[V] ' + (inBreak ? 'ad ' : 'after ') + sample);
+                } else if (stuck && now - stallSince >= 2000) {
+                    fieldLogAppend('page  ', '[V] STALL ' + ((now - stallSince) / 1000).toFixed(0) + 's ' + sample);
+                }
+                if (!stuck && stallSince) {
+                    const stalledMs = now - stallSince;
+                    if (stalledMs >= 3000) { fieldLogAppend('page  ', '[V] stall over after ' + (stalledMs / 1000).toFixed(0) + 's ' + sample); }
+                    stallSince = 0;
+                }
+                last = { el: v, frames: frames };
+            } catch {}
+        }, 1000);
+    }
     const pauseLogState = { count: 0, pausedAt: 0, logged: false, lastEl: null };
     function notePauseEdge(video, kind) {
         try {
@@ -6568,7 +6807,7 @@ twitch-videoad.js text/javascript
                         if (postReloadVideo && postReloadVideo.paused && !postReloadVideo.ended
                             && !playerBufferState.userPauseIntent) {
                             console.log('[AD DEBUG] Post-reload resume — element landed paused after reload' + describePausedLanding(postReloadVideo, preReloadVideo));
-                            playPlayer(postReloadVideo, 'post-reload resume');
+                            playVideoElement(postReloadVideo, 'post-reload resume');
                         }
                         // Correct live drift after reload.
                         // For hard reload with large drift (>5s), hard-seek to live edge to flush
@@ -6986,6 +7225,8 @@ twitch-videoad.js text/javascript
         }
     }
     declareOptions(window);
+    initFieldLog();
+    initPlayLoopBreaker();
     try {
         const lsReloadAfterAd = localStorage.getItem('twitchAdSolutions_reloadPlayerAfterAd');
         if (lsReloadAfterAd !== null) {

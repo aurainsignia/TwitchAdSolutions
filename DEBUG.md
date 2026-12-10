@@ -461,9 +461,9 @@ localStorage.setItem('twitchAdSolutions_hideAdOverlay', 'true');
 
 Refresh the page after changing settings.
 
-## Fork build (aurainsignia): vaft-testing 715.3.0
+## Fork build (aurainsignia): vaft-testing 715.3.1
 
-This fork's `vaft_testing.user.js` is ryanbr's vaft-testing 715.0.96 plus four features of its own. Everything above applies to it unchanged. Each fork feature has its own switch, so one can be turned off on its own to see whether it is involved in a problem. The playlist splice is **off by default** in 715.1.0 (its `Playlist splice` lines only appear once it is turned on); the other three are on. The release scripts (`vaft.user.js`, `vaft-ublock-origin.js`) carry none of this.
+This fork's `vaft_testing.user.js` is ryanbr's vaft-testing 715.0.96 plus five features of its own. Everything above applies to it unchanged. Each fork feature has its own switch, so one can be turned off on its own to see whether it is involved in a problem. The playlist splice is **off by default** in 715.1.0 (its `Playlist splice` lines only appear once it is turned on); the other three are on. The release scripts (`vaft.user.js`, `vaft-ublock-origin.js`) carry none of this.
 
 | Console message | Meaning |
 |---|---|
@@ -482,6 +482,8 @@ This fork's `vaft_testing.user.js` is ryanbr's vaft-testing 715.0.96 plus four f
 | `[AV TRACE] (worker) <channel> <resolution> \| SPLICE native → backup:embed \| prev last seg A ≈ new seq B by PDT (Δseq …, ΔPDT …ms) \|\| window seq …` | Diagnostic only. Each change of the playlist source handed to the player, and where the new timeline picks up. `MEDIA-SEQUENCE went BACKWARDS` or `sequence GAP` in one of these lines is worth reporting |
 | `[AV TRACE] (worker) BLANK_MP4 served #N for …` | An ad segment was answered with a blank segment |
 | `[AV TRACE] (main) video timestampOffset 5.000 → 7.500 (Δ 2.500s)` / `[AV TRACE] (main) t=… video [..] audio [..] A−V skew: …` | What the player did with its buffers during a break and for 30s after it. Type `avSyncMark()` in the console when audio and video drift apart, to mark the moment in the log |
+| `Twitch's player is in a play/pause loop on a <video> that has not played yet (40 play events in Nms, break #K) — keeping play events from it for 300ms, then resuming through the player` | The play-loop safety net (fork build, 715.3.1). In Firefox, a `play()` on a `<video>` that has never played sends Twitch's player into a loop of thousands of pause/play cycles a second, with a frozen picture until the page is reloaded. This line means the loop was caught and stopped. vaft's own post-reload resume no longer starts it (it resumes through the player while the element has never played). Seeing this line means something else started the loop: report it with the lines above |
+| Field log (no console line; `twitchAdSolutions_fieldLog`, on by default) | vaft's `[AD DEBUG]` lines, page and worker, are also kept in localStorage `twitchAdSolutions_fieldLogData` (150K characters, oldest first, kept across reloads; URLs cut to their host). So are `[BANNER]` lines (the ad card's text whenever it changes) and `[V]` lines (a once-a-second `<video>` sample through each ad break and for 60s after it, and through any stall of 2s or more in a visible tab). A sample gives the playhead `t`, `readyState`, `PAUSED`, the new frames since the last sample (`f+0` while unpaused is a frozen picture), the seconds buffered ahead and the picture height. Copy it with `copy(tasFieldLog())` and clear it with `tasFieldLogClear()`. `localStorage.setItem('twitchAdSolutions_fieldLog', 'false')` turns it off |
 
 ```js
 // Turn the playlist splice ON (off by default): trim already-served segments at a source switch and mark it with DISCONTINUITY

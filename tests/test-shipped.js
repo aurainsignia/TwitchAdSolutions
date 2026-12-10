@@ -1741,10 +1741,12 @@ function postReloadResume() {
             // Release logs the rejection inline; the testing pair routes through playPlayer(),
             // which logs it too. Either is fine — a silent catch is not.
             assert.ok(block.includes("postReloadVideo.play()?.then?.(() => console.log('[AD DEBUG] Post-reload resume play() resolved")
-                   || block.includes('playPlayer(postReloadVideo,'),
+                   || block.includes('playPlayer(postReloadVideo,')
+                   || block.includes('playVideoElement(postReloadVideo,'),// fork build 715.3.1: through playPlayer, by the player while the element has not played
                 f + ' resumes a paused element after reload');
             assert.ok(block.includes("(err) => console.log('[AD DEBUG] Post-reload resume play() rejected: '")
-                   || block.includes('playPlayer(postReloadVideo,'),
+                   || block.includes('playPlayer(postReloadVideo,')
+                   || block.includes('playVideoElement(postReloadVideo,'),// fork build 715.3.1: through playPlayer, by the player while the element has not played
                 f + ' logs the post-reload play() rejection');
             assert.ok(!block.includes('postReloadVideo.play()?.catch?.(() => {})'),
                 f + ' does not swallow the post-reload play() rejection — whether the browser '
@@ -11119,6 +11121,156 @@ function forkHeader() {
     });
 }
 
+// Play-loop guard (fork build, 715.3.1). In Firefox, a play() on a <video> that has never played sends
+// Twitch's playback monitor into a pause/play loop that freezes the picture through the ad and after it
+// (measured 2026-12-10, klean, Firefox 161: ~5,800 cycles a second after the post-reload resume).
+function forkPlayLoopGuard() {
+    console.log('\n--- fork: play-loop guard ---');
+    for (const file of FORK_FILES) {
+        const src = read(file);
+        const prelude = 'const calls = []; let player = { play: () => { calls.push(\'player\'); return Promise.resolve(); } };'
+            + ' function getPlayerAndState() { return player ? { player } : null; }'
+            + ' function playPlayer(t, ctx) { calls.push(t === player ? \'player:\' + ctx : \'element:\' + ctx); }'
+            + ' const setPlayer = (p) => { player = p; };';
+        check(file + ': an element that has never played is resumed through Twitch\'s player, one that has through the element', () => {
+            const t = load([extractFunction(file, 'playVideoElement')], ['playVideoElement', 'calls', 'setPlayer'], prelude);
+            t.playVideoElement({ played: { length: 0 } }, 'post-reload resume');
+            t.playVideoElement({ played: { length: 1 } }, 'post-reload resume');
+            t.setPlayer(null);
+            t.playVideoElement({ played: { length: 0 } }, 'post-reload resume');
+            assert.deepStrictEqual(t.calls, [
+                'player:post-reload resume (through the player: the element has not played yet)',
+                'element:post-reload resume',
+                'element:post-reload resume',
+            ]);
+        });
+        check(file + ': the post-reload resume goes through the guard, and the breaker starts with the field log', () => {
+            assert.ok(src.includes('playVideoElement(postReloadVideo, \'post-reload resume\');'));
+            assert.ok(!src.includes('playPlayer(postReloadVideo, \'post-reload resume\');'));
+            assert.ok(src.includes('\n    declareOptions(window);\n    initFieldLog();\n    initPlayLoopBreaker();\n'));
+        });
+        check(file + ': the breaker stops the 40th play event in a second on an unplayed element, holds them 300ms, then resumes through the player', () => {
+            const breakerPrelude = prelude
+                + ' let now = 1000; const Date = { now: () => now }; const setNow = (t) => { now = t; };'
+                + ' const timers = []; const setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };'
+                + ' const playerBufferState = { userPauseIntent: false }; let handler = null;'
+                + ' const window = { addEventListener: (type, fn, capture) => { if (type === \'play\' && capture === true) { handler = fn; } } };'
+                + ' const console = { log: () => {} }; const getHandler = () => handler;';
+            const block = src.slice(src.indexOf('    const playLoopState = {'), src.indexOf('\n    }\n', src.indexOf('    function initPlayLoopBreaker(')) + 6);
+            const t = load([block], ['initPlayLoopBreaker', 'getHandler', 'setNow', 'timers', 'calls', 'playLoopState'], breakerPrelude);
+            t.initPlayLoopBreaker();
+            const h = t.getHandler();
+            assert.ok(h, 'listens for play in the capture phase at the window');
+            const fresh = { tagName: 'VIDEO', played: { length: 0 } };
+            let stopped = 0;
+            const fire = (el) => { let s = false; h({ target: el, stopImmediatePropagation: () => { s = true; } }); if (s) { stopped++; } return s; };
+            for (let i = 0; i < 39; i++) { t.setNow(1000 + i * 10); assert.strictEqual(fire(fresh), false, 'play event ' + (i + 1) + ' passes'); }
+            t.setNow(1400);
+            assert.strictEqual(fire(fresh), true, 'the 40th is stopped');
+            t.setNow(1650);
+            assert.strictEqual(fire(fresh), true, 'held back for 300ms');
+            t.setNow(1701);
+            assert.strictEqual(fire(fresh), false, 'released after 300ms');
+            assert.strictEqual(t.timers.length, 1);
+            assert.strictEqual(t.timers[0].ms, 350);
+            t.timers[0].fn();
+            assert.deepStrictEqual(t.calls, ['player:after breaking a play/pause loop']);
+            // An element that has played is never held back, however many play events it gets.
+            const played = { tagName: 'VIDEO', played: { length: 1 } };
+            for (let i = 0; i < 100; i++) { t.setNow(5000 + i); assert.strictEqual(fire(played), false); }
+            // Nor is a slow trickle on an unplayed one: the count starts again after a second.
+            for (let i = 0; i < 100; i++) { t.setNow(10000 + i * 100); assert.strictEqual(fire(fresh), false); }
+            assert.strictEqual(stopped, 2);
+        });
+    }
+}
+
+// Field log (fork build, 715.3.1): vaft's [AD DEBUG] lines from page and worker, plus a <video> sample
+// around ad breaks and through stalls, kept in localStorage so a field freeze can be read afterwards.
+function forkFieldLog() {
+    console.log('\n--- fork: field log ---');
+    for (const file of FORK_FILES) {
+        const src = read(file);
+        check(file + ': the field log is on by default, reaches the worker and starts right after the options', () => {
+            const opts = {};
+            load([extractFunction(file, 'declareOptions')], ['declareOptions']).declareOptions(opts);
+            assert.strictEqual(opts.FieldLog, true);
+            const blob = blobBody(src);
+            assert.ok(blob.includes('${installFieldLogRelay.toString()}'), 'the relay must be serialized into the blob');
+            assert.ok(blob.includes('FieldLog = ${FieldLog};'), 'the flag must reach the worker');
+            assert.ok(blob.includes('if (FieldLog) { installFieldLogRelay(self); }'), 'the worker must install the relay');
+            assert.ok(src.includes('\n    declareOptions(window);\n    initFieldLog();\n'), 'initFieldLog must run right after declareOptions(window)');
+            assert.ok(/addEventListener\('message', \(e\) => \{\n\s+if \(e\.data && e\.data\.key === 'TasFieldLog'\) \{ fieldLogAppend\('worker', e\.data\.line\); \}/.test(src), 'the page must keep the relayed lines');
+        });
+        check(file + ': the worker relay posts vaft\'s lines only and still logs everything', () => {
+            const { installFieldLogRelay } = load([extractFunction(file, 'installFieldLogRelay')], ['installFieldLogRelay']);
+            const logged = [], posted = [];
+            const scope = { console: { log: (...a) => { logged.push(a); } }, postMessage: (m) => { posted.push(m); } };
+            installFieldLogRelay(scope);
+            scope.console.log('[AD DEBUG] Blocking ads (autoplay)');
+            scope.console.log('twitch player line');
+            scope.console.log({ not: 'a string' });
+            scope.console.log('SimulatedAdsDepth: 2');
+            assert.strictEqual(logged.length, 4);
+            assert.deepStrictEqual(posted, [{ key: 'TasFieldLog', line: '[AD DEBUG] Blocking ads (autoplay)' }, { key: 'TasFieldLog', line: 'SimulatedAdsDepth: 2' }]);
+        });
+        check(file + ': URLs are cut to their host, so no playlist or token is kept', () => {
+            const { redactFieldLogLine } = load([extractFunction(file, 'redactFieldLogLine')], ['redactFieldLogLine']);
+            const out = redactFieldLogLine('[AD DEBUG] Ad segment detected via URL pattern: https://video-edge-1.abc.hls.ttvnw.net/v1/segment/XYZ.ts?sig=deadbeef&token=%7B%22a%22%7D and (http://usher.ttvnw.net/api/channel/hls/x.m3u8?sig=1)');
+            assert.strictEqual(out, '[AD DEBUG] Ad segment detected via URL pattern: video-edge-1.abc.hls.ttvnw.net/… and (usher.ttvnw.net/…)');
+            assert.strictEqual(redactFieldLogLine('no url here'), 'no url here');
+        });
+        check(file + ': the kept log is capped, oldest lines first, and a write is scheduled once', () => {
+            const prelude = 'const FieldLogMaxChars = 300; const fieldLogState = { lines: [], chars: 0, flushTimer: 0, installed: true, repeats: new Map() };'
+                + ' let timers = 0; const setTimeout = () => { timers++; return 1; }; function fieldLogFlush() {}';
+            const t = load([extractFunction(file, 'redactFieldLogLine'), extractFunction(file, 'fieldLogPush')], ['fieldLogPush', 'fieldLogState', '__get'], prelude + '\nconst __get = () => timers;');
+            for (let i = 0; i < 40; i++) { t.fieldLogPush('page  ', '[AD DEBUG] line ' + i); }
+            const st = t.fieldLogState;
+            assert.ok(st.chars <= 300, 'chars ' + st.chars);
+            assert.strictEqual(st.chars, st.lines.reduce((n, l) => n + l.length + 1, 0));
+            assert.ok(/ page +\[AD DEBUG\] line 39$/.test(st.lines[st.lines.length - 1]), st.lines[st.lines.length - 1]);
+            assert.ok(!st.lines.some((l) => / line 0$/.test(l)), 'the oldest line must go first');
+            assert.strictEqual(t.__get(), 1, 'one pending write, not one per line');
+            assert.ok(/^\d\d:\d\d:\d\d\.\d /.test(st.lines[0]), 'each line starts with the local time');
+        });
+        check(file + ': a pause/play storm is kept as one count per line a second, and samples always go in', () => {
+            const prelude = 'const FieldLogMaxChars = 150000; const fieldLogState = { lines: [], chars: 0, flushTimer: 0, installed: true, repeats: new Map() };'
+                + ' const setTimeout = () => 1; function fieldLogFlush() {}';
+            const fns = ['redactFieldLogLine', 'fieldLogAppend', 'fieldLogPush', 'fieldLogFlushRepeats'];
+            const t = load(fns.map((n) => extractFunction(file, n)), ['fieldLogAppend', 'fieldLogFlushRepeats', 'fieldLogState'], prelude);
+            for (let i = 1; i <= 100; i++) {
+                t.fieldLogAppend('page  ', '[AD DEBUG] Video paused by Twitch\'s player while buffering (#' + (i * 20) + ') — readyState 1');
+                t.fieldLogAppend('page  ', '[AD DEBUG] Video playing again after 0.0s paused — readyState 1');
+                if (i % 50 === 0) { t.fieldLogAppend('page  ', '[V] ad t=0.0 rs=1 f+0'); }
+            }
+            t.fieldLogAppend('worker', '[AD DEBUG] Video playing again after 0.0s paused — readyState 1');
+            t.fieldLogFlushRepeats();
+            const body = t.fieldLogState.lines.map((l) => l.slice(11));
+            assert.deepStrictEqual(body, [
+                'page   [AD DEBUG] Video paused by Twitch\'s player while buffering (#20) — readyState 1',
+                'page   [AD DEBUG] Video playing again after 0.0s paused — readyState 1',
+                'page   [V] ad t=0.0 rs=1 f+0',
+                'page   [V] ad t=0.0 rs=1 f+0',
+                'worker [AD DEBUG] Video playing again after 0.0s paused — readyState 1',
+                'page   (×99 more like this, latest: [AD DEBUG] Video paused by Twitch\'s player while buffering (#2000) — readyState 1)',
+                'page   (×99 more like this, latest: [AD DEBUG] Video playing again after 0.0s paused — readyState 1)',
+            ]);
+            t.fieldLogFlushRepeats();
+            assert.strictEqual(t.fieldLogState.lines.length, 7, 'nothing to add when nothing repeated since');
+        });
+        check(file + ': twitchAdSolutions_fieldLog=false turns it off before anything is hooked', () => {
+            const prelude = 'let FieldLog = true; const FieldLogKey = "k"; const fieldLogState = { lines: [], chars: 0, flushTimer: 0, installed: false };'
+                + ' const localStorage = { getItem: (k) => k === "twitchAdSolutions_fieldLog" ? "false" : null };'
+                + ' const realLog = () => {}; const console = { log: realLog };'
+                + ' const window = { addEventListener: () => { throw new Error("hooked"); } };';
+            const t = load([extractFunction(file, 'initFieldLog')], ['initFieldLog', 'console', 'realLog', 'fieldLogState'], prelude + '\nconst __flag = () => FieldLog;');
+            t.initFieldLog();
+            assert.strictEqual(t.console.log, t.realLog, 'console.log must stay as it was');
+            assert.strictEqual(t.fieldLogState.installed, false);
+        });
+    }
+}
+
 asyncChecks.then(() => {
     // Only helpers that were ported verbatim across all four files. Byte-identity is NOT the
     // invariant for the rest: CLAUDE.md describes the pairs as "same logic, different format",
@@ -11226,6 +11378,8 @@ asyncChecks.then(() => {
     forkSpliceContinuity();
     forkSevenTvKeeper();
     forkHeader();
+    forkPlayLoopGuard();
+    forkFieldLog();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
     process.exit(failed > 0 ? 1 : 0);
 });

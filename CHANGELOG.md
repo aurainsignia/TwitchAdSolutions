@@ -1,5 +1,20 @@
 ## Unreleased
 
+### Fork (aurainsignia): vaft-testing 715.3.1
+- **Fix: in Firefox, the picture froze through an ad and stayed frozen after it.** The cause is a play/pause loop in Twitch's player, set off when vaft called `play()` on a `<video>` that had never played: the post-reload resume, after a reload during an ad that left nothing to play.
+  - **How the loop works:** Twitch's playback monitor takes a play event it did not start as a "native play call". It pauses the element and plays it again through `captureGesture`. On an element that has never played, `captureGesture` calls `play()` and `pause()` once more, and the monitor then clears its own "this play is mine" flag. So every play event after that reads as native, and the element never plays the frame that would end the loop.
+  - **Measured 2026-12-10, klean, Firefox 161, headless:** about 5,800 pause/play cycles a second, over a million `pause()` calls in two minutes, and a picture still frozen when the test ended. Chrome does not loop. ryanbr's 715.0.96 takes the same path (`Post-reload resume … Twitch player reports playing`).
+  - **Now:** the post-reload resume goes through Twitch's player while the element has never played (`playVideoElement`). A safety net (`initPlayLoopBreaker`) also stops a loop that anything else starts. It counts play events at the window in the capture phase; at 40 on one unplayed element within a second, it holds them back from Twitch's listener for 300ms, then resumes through the player.
+  - **Live, same case:** before, 519,089 `play()` calls and no recovery. After, 4. With a native `play()` forced on the fresh element, the loop was stopped after 40, and playback was steady 1s after the ad.
+- **Every backup carried klean's real midrolls, signed out included.** In those tests klean ran pods of up to 9 ads (186s), and vaft could only blank them. A black picture through such a pod is the only alternative to the ad; it should now end with the pod instead of freezing.
+- **Field log** (`twitchAdSolutions_fieldLog`, on by default; `false` turns it off). The page keeps vaft's `[AD DEBUG]` lines, and the worker's relayed to it (the worker has no localStorage). It also keeps a once-a-second `<video>` sample through each ad break and for 60s after it, plus any stall of 2s or more in a visible tab, and the ad card's text whenever it changes. All of it goes to localStorage `twitchAdSolutions_fieldLogData`:
+  - It survives reloads and is capped at 150K characters, oldest lines first.
+  - It is written at most every 3s and on pagehide.
+  - URLs are cut to their host, so no playlist, segment or token URL is kept.
+  - Read it with `copy(tasFieldLog())`, clear it with `tasFieldLogClear()`.
+- **Why: 715.3.0 still froze on its first ad in the field (2026-12-10), and no log reached us.** That ad was not a midroll: the card read `Blocking ads`, not `Blocking midroll ads`. A freeze is otherwise known only from what the viewer saw, and the console is gone by the time anyone asks. The log can be read from the browser profile on disk.
+- Ad handling is unchanged from 715.3.0. `ourTwitchAdSolutionsVersion` 813.
+
 ### Fork (aurainsignia): vaft-testing 715.3.0
 - **On ryanbr's vaft-testing 715.0.96** (was 715.0.78), with the fork's four features kept. `@version 715.3.0`, `ourTwitchAdSolutionsVersion` 812 (above upstream's 811). The release pair is ryanbr's 68.5.135, untouched.
 - **Why now: a black screen for a whole midroll on 715.2.0 (2026-12-10), the ad card reading `Blocking ads (stripping) (autoplay)`.** That is every backup carrying the ad, so the ad was stripped and nothing was left to show. It matches upstream #370: since 68.5.29 backup streams were requested signed in as the viewer, so Twitch gave them the viewer's ad too. Upstream requests them signed out by default since 68.5.126 / 715.0.87 (`twitchAdSolutions_backupTokensSignedOut`, opt out with `false`), searches an all-ad break every 10s instead of 20s (715.0.86), and holds main with its ad blanked rather than switch to a backup numbered far apart or running behind (715.0.88 to 715.0.96).
