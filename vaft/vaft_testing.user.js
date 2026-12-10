@@ -5845,10 +5845,11 @@
     // the element and plays it again through captureGesture. On an element that has never played, that
     // calls play() and pause() on it once more, and then the monitor clears its own "this play is mine"
     // flag (onVideoPlay ends with playAttempt = false). In Firefox the next play event therefore reads
-    // as native too, and the loop runs until the element plays a frame, which it never gets the chance
-    // to do. Measured 2026-12-10 on klean in Firefox 161: after vaft's post-reload resume played the
-    // element directly, about 5,800 pause/play cycles a second, a picture frozen through the ad, and
-    // after it, 59 of 60s frozen until the page was left. Chrome does not loop. The player's own play()
+    // as native too. The element is paused again on every turn, so it cannot play its way out: the loop
+    // runs until something resets the player. Measured 2026-12-10 on klean in Firefox 161, after vaft's
+    // post-reload resume played the element directly: about 5,800 pause/play cycles a second, for 39s
+    // through a simulated ad until the end-of-break reload (playing again 3s after it), and in another
+    // run on into a real midroll until the test ended. Chrome does not loop. The player's own play()
     // marks the play as its own, so it ends in one turn.
     function playVideoElement(video, context) {
         try {
