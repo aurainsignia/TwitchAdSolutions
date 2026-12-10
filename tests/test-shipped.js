@@ -1783,6 +1783,15 @@ function csaiHostDecls(file) {
     return read(file).split('\n').filter((l) => /const CsaiAdHost\w* =/.test(l)).join('\n');
 }
 
+// The testing pair's other-ad-server log helpers, sliced as shipped (declarations and both functions).
+function otherAdServerDecls(file) {
+    const src = read(file);
+    const a = src.indexOf('    const OtherAdServerHint = ');
+    const b = src.indexOf('    // Replays (VODs) never reach the m3u8 path:', a);
+    assert.ok(a > 0 && b > a, file + ': other-ad-server helpers found');
+    return src.slice(a, b);
+}
+
 function fetchHook(file) {
     const src = read(file);
     // Start at the pre-filter regex, not the assignment, so the slice carries the real
@@ -1817,6 +1826,8 @@ function fetchHook(file) {
                 ? csaiHostDecls(file) + '\n' + extractFunction(file, 'csaiAdRequestUrl') + '\n'
                   + 'const document = { location: { href: "https://www.twitch.tv/x" } };\n'
                 : '')
+            // The other-ad-server log (testing 715.0.85) comes across as shipped, like the CSAI helper.
+            + (body.includes('describeOtherAdServerRequest(') ? otherAdServerDecls(file) + '\nconst playerBufferState = { inAdBreak: false };\n' : '')
             + body + '\nreturn window.fetch;');
         const win = {};
         const hook = fn((f) => f, (k, v) => sent.push([k, v]), (t, tr) => csai.push([t, tr]),
@@ -1833,6 +1844,17 @@ function fetchHook(file) {
     // thing that actually matters here: a URL object reaches the CSAI path without throwing.
     const hasCsaiCounter = body.includes('countCsaiRequest(');
     const hasCsai = body.includes('edge.ads.twitch.tv');
+
+    // The other-ad-server log (testing 715.0.85) only observes: the caller gets the real fetch's own promise.
+    if (body.includes('describeOtherAdServerRequest(')) {
+        check(file + ': an other-ad-server request still returns the real fetch result', () => {
+            const t = build();
+            const r = t.hook('https://c.amazon-adsystem.com/e/dtb/bid?x=1', {});
+            assert.ok(r && typeof r.then === 'function', 'a promise');
+            const p2 = t.hook('https://ads.twitch.tv/other', {});
+            assert.ok(p2 instanceof Promise);
+        });
+    }
 
     // 1. The ordinary case, headers as a plain object, must keep working.
     check(file + ': captures GQL headers from a plain object', () => {
@@ -3260,10 +3282,10 @@ function workerBlobVariables() {
 function streamInfoFieldCounts() {
     // Fork: CLAUDE.md is not tracked here (the fork keeps its own notes in an untracked file of that
     // name), so this cannot read the counts from it as upstream's test does. The figures upstream's
-    // CLAUDE.md states at 68.5.118 are pinned instead. Same purpose: a field added to or lost from a
+    // CLAUDE.md states at 68.5.135 are pinned instead. Same purpose: a field added to or lost from a
     // release createStreamInfo fails here until the number is changed on purpose.
-    const DOCUMENTED = { vaft: 78, videoSwapNew: 40 };
-    check('createStreamInfo: the field counts are the documented ones (78 vaft, 40 video-swap-new)', () => {
+    const DOCUMENTED = { vaft: 79, videoSwapNew: 40 };
+    check('createStreamInfo: the field counts are the documented ones (79 vaft, 40 video-swap-new)', () => {
         const counted = (f) => (extractFunction(f, 'createStreamInfo')
             .match(/^\s{12}[A-Za-z_][A-Za-z0-9_]*:/gm) || []).length;
         assert.strictEqual(counted(VAFT[0]), DOCUMENTED.vaft,
@@ -5790,10 +5812,18 @@ function recoveryDiagnostics() {
             const a = fn.indexOf("const breakSummary = ");
             const b = fn.indexOf(";\n", a);
             const run = (si) => new Function('streamInfo', fn.slice(a, b + 1) + '\nreturn breakSummary;')(si);
-            assert.strictEqual(run({ LastCommittedBackupPlayerType: 'embed', LoggedBackupAdsByType: new Set(['site', 'popout', 'mobile_web']), BreakTokenFetches: 4 }),
+            const notes = (...n) => new Set(n);
+            assert.strictEqual(run({ LastCommittedBackupPlayerType: 'embed', LoggedBackupAdsByType: new Set(['site', 'popout', 'mobile_web']), BreakTokenFetches: 4, MainHeldForAdsAt: 0, BreakCommitNotes: notes() }),
                 '; served from embed, 3 backup type(s) had ads, 4 fresh token(s)');
-            assert.strictEqual(run({ LastCommittedBackupPlayerType: null, LoggedBackupAdsByType: null, BreakTokenFetches: 0 }),
+            assert.strictEqual(run({ LastCommittedBackupPlayerType: null, LoggedBackupAdsByType: null, BreakTokenFetches: 0, MainHeldForAdsAt: 0, BreakCommitNotes: notes() }),
                 '; no backup committed, 0 backup type(s) had ads, 0 fresh token(s)');
+            // Main held at the end (68.5.134): the 2026-12-09 aspen breaks read 'served from site' with the ad blanked on main.
+            assert.strictEqual(run({ LastCommittedBackupPlayerType: 'site', LoggedBackupAdsByType: new Set(['site']), BreakTokenFetches: 9, MainHeldForAdsAt: 123, BreakCommitNotes: notes('mainheld') }),
+                '; ended on main with its ad blanked (no backup in step with it; site served before that), 1 backup type(s) had ads, 9 fresh token(s)');
+            assert.strictEqual(run({ LastCommittedBackupPlayerType: null, LoggedBackupAdsByType: null, BreakTokenFetches: 0, MainHeldForAdsAt: 123, BreakCommitNotes: notes('mainheld') }),
+                '; ended on main with its ad blanked (no backup in step with it), 0 backup type(s) had ads, 0 fresh token(s)');
+            assert.strictEqual(run({ LastCommittedBackupPlayerType: 'site', LoggedBackupAdsByType: null, BreakTokenFetches: 2, MainHeldForAdsAt: 0, BreakCommitNotes: notes('mainheld') }),
+                '; served from site (main held for part of it), 0 backup type(s) had ads, 2 fresh token(s)');
             const fin = fn.indexOf("+ tailNote + breakSummary");
             assert.ok(a > 0 && fin > a, 'summary built before the Finished line uses it');
             assert.ok(fn.indexOf('streamInfo.LoggedBackupAdsByType.clear();', fin) > fin, 'and before the teardown clears the ad-laden set');
@@ -5866,13 +5896,52 @@ function breakDiagnostics() {
             assert.deepStrictEqual(run({ TotalAllStrippedPolls: 0, FreezeStartedAt: 1 }), []);
             assert.ok(!fn.includes('freeze duration'), 'not presented as a freeze');
         });
-        check(file + ': the natural-recovery line prints once per break per backup type', () => {
+        check(file + ': the freeze-recovery lines print only for a backup still served after the numbering check', () => {
+            // 68.5.131: they printed at the loop's commit, so a backup the numbering check then refused was logged as
+            // "Cycle switched … recovered" and counted as a cycle rescue (2026-12-09 sugarfree scan).
             const fn = extractFunction(file, 'processM3U8');
-            const at = fn.indexOf("became clean during freeze — natural recovery");
-            assert.ok(at > 0 && fn.indexOf("became clean during freeze — natural recovery", at + 1) === -1, 'one such line');
-            const before = fn.slice(fn.lastIndexOf('\n', fn.lastIndexOf('\n', fn.lastIndexOf('\n', at) - 1) - 1), at);
-            assert.ok(before.includes("if (!streamInfo.BreakCommitNotes.has('natural:' + playerType)) {") && before.includes("streamInfo.BreakCommitNotes.add('natural:' + playerType);"), before);
+            const anchor = 'if (freezeSwitch && backupM3u8 && backupPlayerType === freezeSwitch.type) {';
+            const block = braceFrom(fn, anchor);
+            assert.ok(fn.indexOf(anchor) > fn.indexOf('if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {'), 'after the numbering check');
+            assert.ok(fn.includes('freezeSwitch = { type: playerType, from: streamInfo.LastCommittedBackupPlayerType };'), 'recorded at the loop commit');
+            assert.strictEqual(fn.split("during freeze — recovered without reload").length - 1, 1, 'one cycle line');
+            assert.strictEqual(fn.split("became clean during freeze — natural recovery").length - 1, 1, 'one natural line');
+            const run = (fs, served, type, notes) => {
+                const logs = [];
+                const si = { CycleRescuedThisBreak: false, BreakCommitNotes: notes || new Set() };
+                new Function('streamInfo', 'freezeSwitch', 'backupM3u8', 'backupPlayerType', 'console', block)(si, fs, served, type, { log: (m) => logs.push(String(m)) });
+                return { logs, si };
+            };
+            const cycle = run({ type: 'site', from: 'autoplay' }, '#EXTM3U', 'site');
+            assert.ok(/Cycle switched to different clean type \(site, was autoplay\)/.test(cycle.logs[0]) && cycle.si.CycleRescuedThisBreak, cycle.logs.join(' | '));
+            const refused = run({ type: 'site', from: 'autoplay' }, null, null);
+            assert.deepStrictEqual(refused.logs, []);
+            assert.strictEqual(refused.si.CycleRescuedThisBreak, false, 'a refused backup is no rescue');
+            assert.deepStrictEqual(run({ type: 'site', from: 'autoplay' }, '#EXTM3U', 'embed').logs, [], 'another type committed later');
+            const notes = new Set();
+            const nat = run({ type: 'autoplay', from: 'autoplay' }, '#EXTM3U', 'autoplay', notes);
+            assert.ok(/Same backup type \(autoplay\) became clean/.test(nat.logs[0]) && !nat.si.CycleRescuedThisBreak);
+            assert.deepStrictEqual(run({ type: 'autoplay', from: 'autoplay' }, '#EXTM3U', 'autoplay', notes).logs, [], 'once per break per type');
             assert.ok(fn.includes('streamInfo.BreakCommitNotes.clear();'), 'the per-break notes are cleared at break start');
+        });
+        check(file + ': no fast-autoplay reorder while main is held', () => {
+            const src = extractFunction(file, 'processM3U8');
+            const declAt = src.indexOf('const heldAutoplayTriedLast');
+            const decl = src.slice(declAt, src.indexOf(';', declAt) + 1);
+            const fastAuto = braceFrom(src, 'if (!holdingLastResort && !heldAutoplayTriedLast && FastAutoplayFirstTry');
+            const run = (heldAt) => {
+                const logs = [];
+                const list = ['embed', 'site', 'autoplay'];
+                const si = { LastBreakUsedEscapeHatch: true, FastAutoplayConsecutive: 0, LoggedBackupAdsByType: new Set(), AllBackupsAdLadenAt: 0,
+                    LastCommittedBackupPlayerType: null, MainHeldForAdsAt: heldAt };
+                new Function('streamInfo', 'holdingLastResort', 'playerTypesToTry', 'console', 'FastAutoplayFirstTry', 'PreferLowQualityBackup', decl + '\n' + fastAuto)(
+                    si, false, list, { log: (m) => logs.push(String(m)) }, true, true);
+                return { logs, list };
+            };
+            const held = run(Date.now() - 1000);
+            assert.deepStrictEqual(held.logs, []);
+            assert.deepStrictEqual(held.list, ['embed', 'site', 'autoplay']);
+            assert.strictEqual(run(0).list[0], 'autoplay', 'unchanged when main is not held');
         });
         check(file + ': every backup commit records its reason, and hasAdTags runs once per backup fetch', () => {
             const fn = extractFunction(file, 'processM3U8');
@@ -5888,7 +5957,7 @@ function breakDiagnostics() {
             assert.ok(fn.includes("backupCommitReason = backupHasAds ? (holdingLastResort ? 'last resort' : 'last type tried, no fallback fetched') : 'clean';"));
             // processM3U8 has no harness, so a local used outside its block would be a ReferenceError mid-break
             // (the v68.5.34 failure). Each new local's uses must sit inside the block that declares it.
-            for (const decl of ['const backupHasAds', 'let backupCommitReason', 'let backupCommitHasAds', 'let backupCommitFresh', 'let fallbackHasAds', 'const mainReleasedBefore']) {
+            for (const decl of ['const backupHasAds', 'let backupCommitReason', 'let backupCommitHasAds', 'let backupCommitFresh', 'let fallbackHasAds', 'const mainReleasedBefore', 'let freezeSwitch']) {
                 const name = decl.split(' ')[1];
                 const d = fn.indexOf(decl);
                 assert.ok(d > 0 && fn.indexOf(decl, d + 1) === -1, decl);
@@ -6122,8 +6191,9 @@ function lastResortHold() {
             assert.strictEqual(r.held, true);
             assert.deepStrictEqual(r.list, ['autoplay']);
         });
-        check(file + ': the hold ends after 20s, without a cached token, or with no all-ad search', () => {
-            const expired = Object.assign(base(), { AllBackupsAdLadenAt: Date.now() - 21000 });
+        check(file + ': the hold ends after 10s (68.5.125; 20s before), without a cached token, or with no all-ad search', () => {
+            assert.strictEqual(runHold(Object.assign(base(), { AllBackupsAdLadenAt: Date.now() - 9000 })).held, true, 'held at 9s');
+            const expired = Object.assign(base(), { AllBackupsAdLadenAt: Date.now() - 11000 });
             const noCache = Object.assign(base(), { BackupEncodingsM3U8Cache: {} });
             const none = Object.assign(base(), { AllBackupsAdLadenAt: 0 });
             const noCommit = Object.assign(base(), { LastCommittedBackupPlayerType: null });
@@ -6177,7 +6247,7 @@ function lastResortHold() {
         check(file + ': a full search ending all-ad starts the hold and says so', () => {
             const r = lastResort(false);
             assert.ok(r.si.AllBackupsAdLadenAt > 0);
-            assert.ok(r.logs.some((l) => /holding it for 20s/.test(l)), r.logs.join(' | '));
+            assert.ok(r.logs.some((l) => /holding it for 10s instead of searching every poll/.test(l)), r.logs.join(' | '));
         });
         check(file + ': a held poll neither renews the hold nor repeats the line', () => {
             const r = lastResort(true);
@@ -6628,14 +6698,23 @@ function earlyReleaseExperiments() {
             const indent = lines[start].match(/^\s*/)[0];
             const end = lines.findIndex((l, i) => i > start && l === indent + '} else {');
             const posted = [], logged = [];
-            new Function('streamInfo', 'postMessage', 'console', 'skipReloadAfterRelease', lines.slice(start + 1, end).join('\n'))(
-                si, (m) => posted.push(m), { log: (m) => logged.push(String(m)) }, skip);
+            new Function('streamInfo', 'postMessage', 'console', 'skipReloadAfterRelease', 'endedOnMain', lines.slice(start + 1, end).join('\n'))(
+                si, (m) => posted.push(m), { log: (m) => logged.push(String(m)) }, skip, !!si.endedOnMain);
             return { posted, logged };
         };
         check(file + ': a no-strip break from a committed backup skips its reload, tells the main thread, and says so', () => {
             const r = noStrip({ IsUsingModifiedM3U8: false, LastCommittedBackupPlayerType: 'autoplay', AdSegmentsSeenThisBreak: true }, true);
             assert.deepStrictEqual(r.posted, [{ key: 'EarlyReleaseReloadSkipped', backup: 'autoplay' }]);
             assert.ok(r.logged.some((l) => l.includes('reload skipped (EarlyReleaseSkipReload)')) && !r.logged.some((l) => l.includes('reload follows')), r.logged.join('\n'));
+        });
+        check(file + ': a break that ended on main tells the main thread so, not the backup served before', () => {
+            const r = noStrip({ IsUsingModifiedM3U8: false, LastCommittedBackupPlayerType: 'site', AdSegmentsSeenThisBreak: true, endedOnMain: true }, true);
+            assert.deepStrictEqual(r.posted, [{ key: 'EarlyReleaseReloadSkipped', backup: 'main' }]);
+            const fn = extractFunction(file, 'processM3U8');
+            const cap = fn.indexOf('const endedOnMain = streamInfo.MainHeldForAdsAt > 0;');
+            assert.ok(cap > 0 && cap < fn.lastIndexOf('streamInfo.MainHeldForAdsAt = 0;'), 'captured before the teardown zeroes it');
+            assert.strictEqual(fn.split("backup: endedOnMain ? 'main' : (streamInfo.LastCommittedBackupPlayerType || null)").length - 1, 2, 'both skip sites');
+            assert.ok(read(file).includes("const fromBackup = e.data.backup === 'main' ? ' (break ended on main, its ad blanked)' : "));
         });
         check(file + ': without the skip the committed backup still gets its hard reload', () => {
             const r = noStrip({ IsUsingModifiedM3U8: false, LastCommittedBackupPlayerType: 'autoplay', AdSegmentsSeenThisBreak: true }, false);
@@ -6799,7 +6878,7 @@ function earlyReleaseExperiments() {
         });
         check(file + ': a forced reload bypasses the player-healthy skip, which a frozen decoder passes', () => {
             const src = read(file);
-            const fn = src.indexOf('    function doTwitchPlayerTask(isPausePlay, isReload, reloadKind, forceReload) {');
+            const fn = src.indexOf('    function doTwitchPlayerTask(isPausePlay, isReload, reloadKind, forceReload');
             assert.ok(fn > 0);
             const guard = src.indexOf('        if (isReload && !forceReload) {', fn);
             const skip = src.indexOf('Skipping reload — player healthy', fn);
@@ -7135,6 +7214,203 @@ function recoveryCacheAge() {
     }
 }
 
+// Testing 715.0.80, release 68.5.123: a backup is served only if it continues main's segment numbering. A session opened
+// during an ad gets its own pre-roll and is numbered from 0; mid-stream, a player handed it waits for numbers
+// above the ones it has (2026-12-08: embed at 0-26 against main at 213, paused 42s until a reload). Main is
+// then kept and its own ad blanked, with no snapshot or recovery replay, which would change the numbering.
+function testingHoldMain() {
+    console.log('--- hold main when the backup is numbered far behind it ---');
+    const TESTING = VAFT;
+    const shippedBlocks = [];
+    const braceBlock = (src, startText) => {
+        const at = src.indexOf(startText);
+        if (at === -1) { throw new Error('not found: ' + startText.slice(0, 60)); }
+        let depth = 0, seen = false;
+        for (let i = at; i < src.length; i++) {
+            if (src[i] === '{') { depth++; seen = true; }
+            else if (src[i] === '}') { depth--; if (seen && depth === 0) { return src.slice(at, i + 1); } }
+        }
+        throw new Error('unbalanced: ' + startText.slice(0, 60));
+    };
+    const media = (seq, ads, edgeMs) => '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' + seq + '\n' + (ads ? '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"\n' : '')
+        + (edgeMs ? '#EXT-X-PROGRAM-DATE-TIME:' + new Date(edgeMs).toISOString() + '\n' : '')
+        + '#EXTINF:2.000,' + (ads ? 'DCM|1' : 'live') + '\nhttps://x/s' + seq + '.ts\n';
+    const EDGE = Date.parse('2026-12-09T03:00:00.000Z');
+    for (const file of TESTING) {
+        const src = (() => { try { return extractFunction(file, 'processM3U8'); } catch (e) { return e; } })();
+        const decide = (opts) => {
+            if (src instanceof Error) { throw src; }
+            const o = Object.assign({ main: 213, backup: 5, enhanced: false, stripping: true, showing: true, type: 'embed' }, opts);
+            // The check and the line after it, both as shipped: that line is what clears the hold on any commit.
+            const head = braceBlock(src, 'if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {');
+            const after = src.slice(src.indexOf(head) + head.length).split('\n')[1];
+            if (!shippedBlocks.some((b) => b[0] === file)) { shippedBlocks.push([file, head + '\n' + after]); }
+            const block = head + '\n' + (after.includes('MainHeldForAdsAt') ? after : '');
+            const logs = [];
+            const si = Object.assign({ IsShowingAd: o.showing, BreakCommitNotes: new Set(), AllBackupsAdLadenAt: 777, MainHeldForAdsAt: 0, AdBreakStartedAt: Date.now() - 20000,
+                ActiveBackupPlayerType: 'autoplay', LastServedBackupM3u8: '#EXTM3U old' }, o.si || {});
+            // getPlaylistEdgeMs as shipped (68.5.127's edge rule calls it; it is worker-serialized already).
+            const r = new Function('streamInfo', 'textStr', 'isEnhanced', 'IsAdStrippingEnabled', 'console', 'state',
+                extractFunction(file, 'getPlaylistEdgeMs') + '\nlet backupM3u8 = state.b, backupPlayerType = state.t, backupCommitHasAds = true;\n' + block + '\nreturn { backupM3u8, backupPlayerType, backupCommitHasAds };')(
+                si, media(o.main, true, o.mainEdge), o.enhanced, o.stripping, { log: (m) => logs.push(String(m)) },
+                { b: o.backup === null ? null : media(o.backup, true, o.backupEdge), t: o.type });
+            return Object.assign(r, { si, logs });
+        };
+        check(file + ': a backup numbered far behind main is not served; main is held and the hold ended', () => {
+            const r = decide({});
+            assert.strictEqual(r.backupM3u8, null);
+            assert.strictEqual(r.backupPlayerType, null);
+            assert.strictEqual(r.backupCommitHasAds, false);
+            assert.ok(r.si.MainHeldForAdsAt > 0);
+            assert.strictEqual(r.si.AllBackupsAdLadenAt, 0);
+            assert.strictEqual(r.si.ActiveBackupPlayerType, null, 'the banner would still name the old backup');
+            assert.strictEqual(r.si.LastServedBackupM3u8, null, 'the release log would describe a switch from it');
+            assert.strictEqual(r.logs.length, 1);
+            assert.ok(/Holding the main stream through the ad: the embed backup is a separate session numbered from segment 5, main is at 213/.test(r.logs[0]), r.logs[0]);
+        });
+        check(file + ': logged once per break', () => {
+            const notes = new Set(['mainheld']);
+            assert.strictEqual(decide({ si: { BreakCommitNotes: notes } }).logs.length, 0);
+        });
+        check(file + ': a backup sharing main\'s numbering, within 10 either way, is served and clears the hold', () => {
+            for (const backup of [213, 205, 203, 223]) {
+                const r = decide({ backup, si: { MainHeldForAdsAt: 123 } });
+                assert.ok(r.backupM3u8, 'backup at ' + backup + ' not served');
+                assert.strictEqual(r.si.MainHeldForAdsAt, 0, 'hold not cleared at ' + backup);
+                assert.strictEqual(r.si.AllBackupsAdLadenAt, 777);
+            }
+            assert.ok(decide({ backup: 202 }).backupM3u8 === null, '11 behind should hold main');
+        });
+        check(file + ': a page-open pre-roll (main numbered from 0 too) is unaffected', () => assert.ok(decide({ main: 0, backup: 0 }).backupM3u8));
+        // 68.5.130: numbered far ahead is held out too (a main session opened during a pre-roll, numbered from 0, against
+        // signed-out backups numbered like a stream in progress).
+        check(file + ': a backup numbered more than 10 ahead of main is not served', () => {
+            const r = decide({ main: 126, backup: 3766 });
+            assert.strictEqual(r.backupM3u8, null);
+            assert.ok(r.si.MainHeldForAdsAt > 0);
+            assert.ok(/the embed backup is numbered far ahead of main \(its newest segment #3767, main's #127\), and a player switched to it and back would wait for segments it already has \(20\.0s into the break\)$/.test(r.logs[0]), r.logs[0]);
+            assert.strictEqual(decide({ main: 0, backup: 3640 }).backupM3u8, null, 'the page-open pre-roll from a live-numbered backup');
+            assert.strictEqual(decide({ backup: 224 }).backupM3u8, null, '11 ahead');
+        });
+        check(file + ': ahead is measured on the newest segment: a normal backup in a long break is not refused', () => {
+            // Main's MEDIA-SEQUENCE stands still through the ad while its window grows; the backup's moves on.
+            if (src instanceof Error) { throw src; }
+            const head = braceBlock(src, 'if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {');
+            const many = (seq, n) => '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' + seq + '\n' + Array.from({ length: n }, (_, i) => '#EXTINF:2.000,live\nhttps://x/' + (seq + i) + '.ts\n').join('');
+            const r = new Function('streamInfo', 'textStr', 'isEnhanced', 'IsAdStrippingEnabled', 'console', 'state',
+                extractFunction(file, 'getPlaylistEdgeMs') + '\nlet backupM3u8 = state.b, backupPlayerType = state.t, backupCommitHasAds = true;\n' + head + '\nreturn backupM3u8;')(
+                { IsShowingAd: true, BreakCommitNotes: new Set(), AllBackupsAdLadenAt: 0, MainHeldForAdsAt: 0 }, many(15303, 31), false, true, { log: () => {} }, { b: many(15320, 14), t: 'site' });
+            assert.ok(r, 'main frozen at 15303 with 31 segments (newest #15333), backup at 15320-15333: served');
+        });
+        // 68.5.127: the same rule on Twitch's clock. A backup sharing main's numbering but dated more than 20s
+        // behind it is not served either (a 63.6s forward jump at the release on 2026-12-09).
+        check(file + ': a backup dated more than 20s behind main is not served, whatever its numbering', () => {
+            const r = decide({ backup: 213, mainEdge: EDGE, backupEdge: EDGE - 60000 });
+            assert.strictEqual(r.backupM3u8, null);
+            assert.ok(r.si.MainHeldForAdsAt > 0);
+            assert.strictEqual(r.si.AllBackupsAdLadenAt, 0);
+            assert.ok(/the embed backup runs 60\.0s behind main \(newest segment dated that much earlier\), and the player would skip that much of the stream when main returns \(20\.0s into the break\)$/.test(r.logs[0]), r.logs[0]);
+            assert.strictEqual(decide({ backup: 213, mainEdge: EDGE, backupEdge: EDGE - 20001 }).backupM3u8, null, 'just over 20s');
+        });
+        check(file + ': within 20s, ahead of main, or with no dates: served as before', () => {
+            for (const [m, b] of [[EDGE, EDGE - 20000], [EDGE, EDGE - 6000], [EDGE, EDGE + 30000], [0, EDGE - 60000], [EDGE, 0], [0, 0]]) {
+                assert.ok(decide({ backup: 213, mainEdge: m, backupEdge: b }).backupM3u8, 'main ' + m + ' backup ' + b);
+            }
+        });
+        check(file + ': numbered far behind AND dated behind: the numbering line, once', () => {
+            const r = decide({ mainEdge: EDGE, backupEdge: EDGE - 60000 });
+            assert.strictEqual(r.logs.length, 1);
+            assert.ok(/numbered from segment 5, main is at 213/.test(r.logs[0]), r.logs[0]);
+        });
+        check(file + ': HEVC/AV1, stripping off, or no ad break: unchanged', () => {
+            assert.ok(decide({ enhanced: true }).backupM3u8);
+            assert.ok(decide({ stripping: false }).backupM3u8);
+            assert.ok(decide({ showing: false }).backupM3u8);
+        });
+        check(file + ': with main held, the last-resort branch still starts the hold but says nothing', () => {
+            if (src instanceof Error) { throw src; }
+            const block = braceBlock(src, 'if (!holdingLastResort) {');
+            const runIt = (held) => {
+                const logs = [];
+                const si = { AllBackupsAdLadenAt: 0, MainHeldForAdsAt: held };
+                new Function('streamInfo', 'holdingLastResort', 'console', 'playerType', block)(si, false, { log: (m) => logs.push(String(m)) }, 'embed');
+                return { si, logs };
+            };
+            const held = runIt(Date.now());
+            assert.deepStrictEqual(held.logs, []);
+            assert.ok(held.si.AllBackupsAdLadenAt > 0, 'the hold must still start: the check before the commit reads the result');
+            assert.strictEqual(runIt(0).logs.length, 1, 'the line is gone outside the main hold');
+        });
+        check(file + ': with no backup, nothing changes', () => {
+            const r = decide({ backup: null, si: { MainHeldForAdsAt: 55 } });
+            assert.strictEqual(r.si.MainHeldForAdsAt, 55);
+        });
+        // Release re-searches every 20s while main is held; testing (715.0.84) skips the search for the rest of the break.
+        const noReSearch = /testing/.test(file);
+        check(file + (noReSearch ? ': while main is held the search is skipped for the rest of the break' : ': while main is held the search is skipped for 20s, then runs once'), () => {
+            if (src instanceof Error) { throw src; }
+            const at = src.indexOf('const holdingMain = ');
+            const lines = src.slice(at, src.indexOf('if (holdingMain) { playerTypesToTry.length = 0; }', at) + 'if (holdingMain) { playerTypesToTry.length = 0; }'.length);
+            const run = (heldAt) => { const list = ['site', 'embed', 'autoplay']; new Function('streamInfo', 'playerTypesToTry', lines)({ MainHeldForAdsAt: heldAt }, list); return list.length; };
+            assert.strictEqual(run(Date.now() - 5000), 0);
+            assert.strictEqual(run(Date.now() - 21000), noReSearch ? 0 : 3);
+            assert.strictEqual(run(Date.now() - 600000), noReSearch ? 0 : 3);
+            assert.strictEqual(run(0), 3);
+            assert.ok(at > src.indexOf('if (holdingLastResort) {') && at < src.indexOf('for (let playerTypeIndex = 0; !backupM3u8'), 'not between the hold and the loop');
+        });
+        check(file + ': reloads stay off while main is held, and the "ads may leak" line is not printed for it', () => {
+            if (src instanceof Error) { throw src; }
+            assert.ok(src.includes('const allBackupsAdLaden = streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0;'));
+            assert.ok(src.includes('allBackupsAdLaden: streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0'));
+            assert.ok(src.includes("if (!(streamInfo.MainHeldForAdsAt > 0)) { console.log('[AD DEBUG] No ad-free backup stream found"));
+            const commitAt = src.indexOf('            if (backupM3u8 && streamInfo.IsShowingAd) {');
+            assert.ok(src.indexOf('if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {') < commitAt, 'the check is not before the commit');
+            assert.ok(src.indexOf('const heldRecheck = streamInfo.HeldSessionRecheck;') < src.indexOf('if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced'), 'the check runs before the recheck');
+        });
+        // The strip path while main is held: the shipped stripAdSegments in a real worker scope.
+        const strip = (() => {
+            try {
+                const decl = extractFunction(file, 'declareOptions');
+                const keys = Object.keys(new Function(decl + '\nconst o = {}; declareOptions(o); return o;')());
+                const logs = [];
+                const body = 'const console = { log: (m) => logs.push(String(m)) };\n'
+                    + ['declareOptions', 'hasAdTags', 'createStreamInfo', 'stripAdSegments'].map((n) => extractFunction(file, n)).join('\n')
+                    + '\nconst __o = {}; declareOptions(__o);\n' + keys.map((k) => 'let ' + k + ' = __o.' + k + ';').join('\n')
+                    + '\nreturn { stripAdSegments, createStreamInfo };';
+                return Object.assign(new Function('logs', 'postMessage', body)(logs, () => {}), { logs });
+            } catch (e) { return e; }
+        })();
+        const AD = '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2030-01-01T00:00:00.000Z",DURATION=30.0';
+        const seg = (title, name) => '#EXTINF:2.000,' + title + '\nhttps://x.invalid/' + name + '.ts';
+        const withLive = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:100', AD, seg('live', 'live1'), seg('live', 'live2'), seg('DCM|1', 'ad1')].join('\n');
+        const allAds = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:103', AD, seg('DCM|1', 'ad2'), seg('DCM|1', 'ad3')].join('\n');
+        const stripRun = (held, snapshot) => {
+            if (strip instanceof Error) { throw strip; }
+            const si = strip.createStreamInfo('somechannel', '#EXTM3U', '?sig=x');
+            strip.stripAdSegments(withLive, false, si);
+            si.MainHeldForAdsAt = held ? Date.now() : 0;
+            if (snapshot) { si.LastCleanNativeM3U8 = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:90\n#EXTINF:2.000,live\nhttps://x.invalid/snap.ts'; si.LastCleanNativePlaylistAt = Date.now(); }
+            return strip.stripAdSegments(allAds, false, si);
+        };
+        check(file + ': while main is held, an all-ad poll keeps its own numbering and replays nothing', () => {
+            const out = stripRun(true);
+            assert.ok(out.includes('#EXT-X-MEDIA-SEQUENCE:103'), 'numbering changed');
+            assert.ok(!out.includes('live1.ts') && !out.includes('live2.ts'), 'recovery segments replayed');
+            assert.ok(out.includes('ad2.ts') && out.includes('ad3.ts'), 'the blanked ad lines are gone');
+            const snap = stripRun(true, true);
+            assert.ok(!snap.includes('snap.ts') && snap.includes('#EXT-X-MEDIA-SEQUENCE:103'), 'the clean snapshot was served');
+        });
+        check(file + ': without the hold, the replay and the snapshot work as before', () => {
+            assert.ok(stripRun(false).includes('live1.ts'), 'recovery not replayed');
+            assert.ok(stripRun(false, true).includes('snap.ts'), 'snapshot not served');
+        });
+    }
+    check('hold-main: the numbering check is identical in all four vaft files', () => {
+        assert.strictEqual(shippedBlocks.length, 4);
+        for (const [f, b] of shippedBlocks.slice(1)) { assert.strictEqual(b, shippedBlocks[0][1], f); }
+    });
+}
+
 // The 5-minute stream cleanup. A paused player stops polling, so its LastSeenAt stops moving, and
 // after 30 minutes the cleanup deleted the registration of the stream still on screen; on resume
 // its playlists, ads included, went through unprocessed. The most recently seen stream is kept.
@@ -7393,7 +7669,10 @@ async function heldSessionRecheck() {
             const from = src.indexOf('            const heldRecheck = streamInfo.HeldSessionRecheck;');
             const to = src.indexOf('            if (!backupM3u8 && fallbackM3u8) {', from);
             if (from === -1 || to === -1) { throw new Error('recheck block not found'); }
-            block = src.slice(from, to);
+            // The served line and selectedType follow the numbering check (68.5.134): `refuse` stands in for it.
+            block = src.slice(from, to) + '\nif (state.refuse) { backupM3u8 = null; backupPlayerType = null; }\n'
+                + src.slice(src.indexOf('            if (heldServedType && backupM3u8 && backupPlayerType === heldServedType) {'), src.indexOf('            if (heldServedType && backupM3u8 && backupPlayerType === heldServedType && !heldRecheck.selectedAt) {'))
+                + braceBlock(src, 'if (heldServedType && backupM3u8 && backupPlayerType === heldServedType && !heldRecheck.selectedAt) {');
             record = braceBlock(src, "if (backupHasAds && !isEnhanced && realPlayerType !== 'autoplay') {");
             helpers = new Function(['getDeclaredAdWindow', 'getLiveMarkerAdOver', 'getPlaylistEdgeMs'].map((n) => extractFunction(file, n)).join('\n')
                 + '\nreturn { getDeclaredAdWindow, getLiveMarkerAdOver, getPlaylistEdgeMs };')();
@@ -7413,7 +7692,7 @@ async function heldSessionRecheck() {
                 + ' backupCommitReason = "", backupCommitFresh = true; const backupVariantByType = {};\n'
                 + block + '\nreturn { backupM3u8, backupPlayerType, backupCommitReason, backupCommitHasAds, backupCommitFresh, backupVariantByType }; })();');
             const result = await fn(si, o.holding, o.isEnhanced, null,
-                { backupM3u8: o.backupM3u8, hasAds: o.hasAds, type: si.LastCommittedBackupPlayerType },
+                { backupM3u8: o.backupM3u8, hasAds: o.hasAds, type: si.LastCommittedBackupPlayerType, refuse: !!o.refuse },
                 { log: (m) => logged.push(m) },
                 async (_f, url) => { fetched.push(url); const a = answers[url]; return typeof a === 'number' ? { status: a } : { status: 200, text: async () => a }; },
                 (t) => t, (t) => t.includes('twitch-stitched-ad'), () => 'variant', helpers.getLiveMarkerAdOver, helpers.getPlaylistEdgeMs, o.early, true);
@@ -7528,6 +7807,36 @@ async function heldSessionRecheck() {
             }
             return { gone, many, p1, p2, none };
         });
+        const mainHeld = await scenario(async () => {
+            // Main held (no hold of its own, nothing committed this poll): every session is rechecked, the last committed one too.
+            const si = base(['embed', 'site'], { AllBackupsAdLadenAt: 0, MainHeldForAdsAt: Date.now() - 5000 });
+            const opts = { holding: false, backupM3u8: null, hasAds: false };
+            const r1 = await run(si, { 'https://v/embed': AD(0, false), 'https://v/site': AD(2) }, opts);
+            const r2 = await run(si, { 'https://v/embed': AD(0, false), 'https://v/site': AD(3) }, opts);
+            const off = await run(base(['embed', 'site'], { AllBackupsAdLadenAt: 0 }), { 'https://v/site': AD(2) }, opts);
+            const refused = base(['embed', 'site'], { AllBackupsAdLadenAt: 0, MainHeldForAdsAt: Date.now() - 5000 });
+            refused.BackupEncodingsM3U8Cache.site = '#EXTM3U an earlier site session';
+            await run(refused, { 'https://v/site': AD(2) }, opts);
+            const rr = await run(refused, { 'https://v/site': AD(3) }, Object.assign({ refuse: true }, opts));
+            return { si, r1, r2, off, refused, rr };
+        });
+        check(file + ': with main held, held sessions are rechecked (the last committed type too) and one whose ad is over is served', () => {
+            const { si, r1, r2, off } = ok(mainHeld);
+            assert.deepStrictEqual(r1.fetched.sort(), ['https://v/embed', 'https://v/site']);
+            assert.strictEqual(r2.result.backupPlayerType, 'site');
+            assert.strictEqual(si.HeldSessionRecheck.selectedType, 'site');
+            assert.strictEqual(r2.logged.filter((m) => m.includes('Held session (site) ad over on two rechecks')).length, 1);
+            assert.strictEqual(off.fetched.length, 0, 'rechecked with neither hold set (should not be)');
+        });
+        check(file + ': a rechecked session the numbering check refuses is not logged as served', () => {
+            const { refused, rr } = ok(mainHeld);
+            assert.strictEqual(rr.result.backupPlayerType, null);
+            assert.strictEqual(refused.HeldSessionRecheck.selectedType, '');
+            assert.ok(!rr.logged.some((m) => m.includes('serving it')), rr.logged.join(' | '));
+            assert.ok(!refused.HeldSessionRecheck.sessions.has('site'), 'dropped, as on any selection');
+            // Cached, its ad now over, it would be the next search's first clean answer, refused again, ending that search.
+            assert.strictEqual(refused.BackupEncodingsM3U8Cache.site, null, 'left in the backup cache');
+        });
         check(file + ': a session whose fetch fails (an expired token) is dropped', () => assert.ok(!ok(misc).gone.HeldSessionRecheck.sessions.has('site')));
         check(file + ': at most 4 sessions are fetched on a poll', () => assert.strictEqual(ok(misc).many.fetched.length, 4));
         check(file + ': every held session is looked at within two polls, a confirming one first', () => {
@@ -7606,6 +7915,7 @@ async function heldSessionRecheck() {
         }
     });
 }
+
 
 // The also-has-ads line names the backup's own declared ad and whether it ends before or after the
 // main stream's (68.5.117 / 715.0.77): a backup only shortens the wait if its ad ends sooner.
@@ -8249,8 +8559,17 @@ function testingHdBackupTypes() {
     };
     for (const file of VAFT) {
         check(file + ': channel_home_live and dashboard are tried right after site, as plain web types, and pin', () => {
-            // site-IOS (testing 715.0.70, release 68.5.112), from AdGuard Extra, right after site.
-            assert.deepStrictEqual(list(file), ['site', 'site-IOS', 'channel_home_live', 'dashboard', 'popout', 'mobile_web', 'embed']);
+            // site-IOS (testing 715.0.70, release 68.5.112), from AdGuard Extra, right after site;
+            // site-PS5 (testing only, 715.0.85, TTV-AB 34.0.0) right after it.
+            const TESTING_ONLY = file.includes('testing');
+            assert.deepStrictEqual(list(file), TESTING_ONLY
+                ? ['site', 'site-IOS', 'site-PS5', 'channel_home_live', 'dashboard', 'popout', 'mobile_web', 'embed']
+                : ['site', 'site-IOS', 'channel_home_live', 'dashboard', 'popout', 'mobile_web', 'embed']);
+            if (TESTING_ONLY) {
+                const ps5 = new Function(extractFunction(file, 'parseBackupCandidate') + '\nreturn parseBackupCandidate;')()('site-PS5');
+                assert.deepStrictEqual([ps5.playerType, ps5.platform, ps5.hasPlatformSuffix], ['site', 'ps5', true], 'site-PS5 asks for a site token on platform ps5');
+                assert.ok(!/PrerollOnlyBackupPlayerTypes = \[[^\]]*site-PS5/.test(read(file)), 'site-PS5 is tried on midrolls too');
+            }
             assert.ok(read(file).includes("const sourceQualityTypes = ['embed', 'site', 'popout', 'channel_home_live', 'dashboard'];"), 'pinnable like the other full-quality types');
             const parse = new Function(extractFunction(file, 'parseBackupCandidate') + '\nreturn parseBackupCandidate;')();
             {
@@ -9969,7 +10288,7 @@ function forkAdOwnedResume() {
             assert.deepStrictEqual(s.calls, []);
             assert.strictEqual(s.resumeAdOwnedPause(s.video, 'x'), false);
         });
-        check(file + ': the pause listener asks in order: our own pause, the user\'s controls, the hidden-tab guard, Twitch\'s buffering pause, the ad, then the user', () => {
+        check(file + ': the pause listener asks in order: our own pause, the user\'s controls, Twitch\'s buffering pause, the hidden-tab guard, the ad, then the user', () => {
             const src = read(file);
             const a = src.indexOf("                    video.addEventListener('pause', () => {");
             const b = src.indexOf("                    video.addEventListener('play', () => {", a);
@@ -10000,7 +10319,7 @@ function forkAdOwnedResume() {
             assert.strictEqual(run({ buffering: true }), '', 'Twitch\'s buffering pause is not the user\'s');
             assert.strictEqual(run({ buffering: true, adContext: true, inAdBreak: true }), '', 'a buffering pause in a break is left to the player, not resumed over it');
             assert.strictEqual(run({ buffering: true, explicit: true }), 'user:true', 'the user\'s own control wins over a buffering state');
-            assert.strictEqual(run({ buffering: true, hidden: true }), 'background', 'a hidden tab keeps its own guard');
+            assert.strictEqual(run({ buffering: true, hidden: true }), '', 'a buffering pause in a hidden tab starts no resume chain and uses no strike (upstream 68.5.121)');
             assert.strictEqual(run({ weJustPaused: 49000, explicit: true, adContext: true }), '', 'our own pause is ignored first, as before');
             assert.strictEqual(run({ explicit: true, hidden: true, adContext: true, inAdBreak: true }), 'user:true');
             assert.strictEqual(run({ hidden: true, adContext: true, inAdBreak: true }), 'background', 'a hidden tab keeps its own guard, break or not');
@@ -10790,13 +11109,13 @@ function forkHeader() {
         assert.ok(!/ryanbr\/TwitchAdSolutions\/raw/.test(head), 'an update address still points at upstream');
         // Same @name and @namespace as the installed copy, so it is updated in place rather than installed beside it.
         assert.ok(head.includes('// @name         TwitchAdSolutions (vaft-testing)\n') && head.includes('// @namespace    https://github.com/ryanbr/TwitchAdSolutions\n'));
-        // Managers compare version segments numerically: above the fork's last (715.1.0) and upstream's 715.0.78.
+        // Managers compare version segments numerically: above the fork's last (715.2.0) and upstream's 715.0.96.
         const v = (head.match(/\/\/ @version\s+(\d+)\.(\d+)\.(\d+)\n/) || []).slice(1).map(Number);
-        assert.ok(v.length === 3 && (v[0] > 715 || (v[0] === 715 && v[1] >= 2)), '@version ' + v.join('.'));
+        assert.ok(v.length === 3 && (v[0] > 715 || (v[0] === 715 && v[1] >= 3)), '@version ' + v.join('.'));
         const internal = (f) => Number((read(f).match(/\n    const ourTwitchAdSolutionsVersion = (\d+);/) || [])[1]);
         assert.strictEqual(internal(FORK_FILES[0]), internal(FORK_FILES[1]), 'the pair must carry the same internal version');
-        // Above upstream's testing 715.0.78 (793): the higher internal version wins when two copies run.
-        assert.ok(internal(FORK_FILES[0]) >= 794, 'internal version ' + internal(FORK_FILES[0]));
+        // Above upstream's testing 715.0.96 (811): the higher internal version wins when two copies run.
+        assert.ok(internal(FORK_FILES[0]) >= 812, 'internal version ' + internal(FORK_FILES[0]));
     });
 }
 
@@ -10861,6 +11180,11 @@ asyncChecks.then(() => {
     backgroundResumeGuard();
     pauseEdgeLog();
     frozenPictureLog();
+    ttvab34Diagnostics();
+    stallFixMinDuration();
+    behindBackupSkipped();
+    backupSwitchGap();
+    stoppedPlayerReload();
     avOffsetLog();
     bufferingPauseNotIntent();
     liveSequenceLagRule();
@@ -10879,6 +11203,7 @@ asyncChecks.then(() => {
     workerInjectionQuoting();
     pinCleanOnly();
     recoveryCacheAge();
+    testingHoldMain();
     adUrlRewrite();
     streamInfoFieldsDeclared();
     bannerWriteGuard();
@@ -10928,9 +11253,10 @@ function backgroundResumeGuard() {
             assert.ok(block, 'no block');
             let hidden = true; const timers = []; const logs = [];
             const state = { userPauseIntent: false };
-            const fn = new Function('isDocumentHidden', 'playerBufferState', 'setTimeout', 'clearTimeout', 'console',
+            let buffering = false;
+            const fn = new Function('isDocumentHidden', 'playerBufferState', 'setTimeout', 'clearTimeout', 'console', 'isPlayerBufferingPause',
                 block + '\n return { scheduleBackgroundResume, backgroundResumeState, clearBackgroundResumeTimers };');
-            const g = fn(() => hidden, state, (f, d) => { timers.push({ f, d }); return timers.length; }, () => {}, { log: (m) => logs.push(m) });
+            const g = fn(() => hidden, state, (f, d) => { timers.push({ f, d }); return timers.length; }, () => {}, { log: (m) => logs.push(m) }, () => buffering);
             const video = { paused: true, ended: false, isConnected: true, plays: 0, play() { this.plays++; return Promise.resolve(); } };
             g.scheduleBackgroundResume(video);
             assert.strictEqual(video.plays, 1, 'first chain plays at once');
@@ -10940,6 +11266,9 @@ function backgroundResumeGuard() {
             hidden = false; timers[0].f();
             assert.strictEqual(video.plays, 5, 'a retry after the tab is visible leaves it to the focus handler');
             hidden = true;
+            buffering = true; timers[1].f();
+            assert.strictEqual(video.plays, 5, 'a retry while Twitch\'s player is buffering leaves it to resume by itself');
+            buffering = false;
             g.scheduleBackgroundResume(video);
             assert.strictEqual(g.backgroundResumeState.chains, 2);
             assert.strictEqual(state.userPauseIntent, false);
@@ -10948,6 +11277,58 @@ function backgroundResumeGuard() {
             assert.strictEqual(video.plays, before, 'a third pause in one hidden period is not fought');
             assert.strictEqual(state.userPauseIntent, true, 'a persistent hidden pause is treated as deliberate');
             assert.strictEqual(logs.filter((m) => m.includes('treating as deliberate')).length, 1);
+        });
+    }
+    for (const file of VAFT) {
+        check(file + ': giving up cancels the last chain\'s pending retries', () => {
+            const block = blocks[file];
+            assert.ok(block, 'no block');
+            // A timer clock where a cancelled timer really does not fire.
+            const timers = new Map(); let nextId = 1;
+            const fakeSet = (fn, d) => { const id = nextId++; timers.set(id, { fn, d }); return id; };
+            const fakeClear = (id) => { timers.delete(id); };
+            const runPending = () => { const due = [...timers.values()]; timers.clear(); for (const t of due) t.fn(); };
+            const state = { userPauseIntent: false };
+            const g = new Function('isDocumentHidden', 'playerBufferState', 'setTimeout', 'clearTimeout', 'console', 'isPlayerBufferingPause',
+                block + '\n return { scheduleBackgroundResume, backgroundResumeState };')(() => true, state, fakeSet, fakeClear, { log: () => {} }, () => false);
+            const video = { paused: true, ended: false, isConnected: true, plays: 0, play() { this.plays++; return Promise.resolve(); } };
+            g.scheduleBackgroundResume(video);
+            runPending();
+            g.scheduleBackgroundResume(video);// chain 2: one play now, four retries pending
+            const afterChain2 = video.plays;
+            assert.strictEqual(timers.size, 4);
+            g.scheduleBackgroundResume(video);// the third pause: give up
+            assert.strictEqual(timers.size, 0, 'chain 2 retries still pending after giving up');
+            runPending();
+            assert.strictEqual(video.plays, afterChain2, 'play() was called after giving up');
+            assert.strictEqual(state.userPauseIntent, true);
+        });
+    }
+    for (const file of VAFT) {
+        check(file + ': a strike expires 60s after the last resume', () => {
+            // 68.5.132: two pauses 35s after a break used both strikes; a pause 35 minutes later in the same hidden
+            // period was taken for the viewer's and left the stream paused.
+            const block = blocks[file];
+            assert.ok(block, 'no block');
+            let now = 1000000;
+            const state = { userPauseIntent: false };
+            const logs = [];
+            const g = new Function('isDocumentHidden', 'playerBufferState', 'setTimeout', 'clearTimeout', 'console', 'isPlayerBufferingPause', 'Date',
+                block + '\n return { scheduleBackgroundResume, backgroundResumeState };')(() => true, state, () => 0, () => {}, { log: (m) => logs.push(String(m)) }, () => false, { now: () => now });
+            const video = { paused: true, ended: false, isConnected: true, plays: 0, play() { this.plays++; return Promise.resolve(); } };
+            g.scheduleBackgroundResume(video);
+            g.scheduleBackgroundResume(video);
+            now += 35 * 60000;
+            const before = video.plays;
+            g.scheduleBackgroundResume(video);
+            assert.strictEqual(video.plays, before + 1, 'the late pause is resumed');
+            assert.strictEqual(state.userPauseIntent, false);
+            assert.ok(/chain 1\/2/.test(logs[logs.length - 1]), logs.join(' | '));
+            now += 59000;
+            g.scheduleBackgroundResume(video);
+            now += 59000;
+            g.scheduleBackgroundResume(video);
+            assert.strictEqual(state.userPauseIntent, true, 'pauses within 60s of each resume still give up');
         });
     }
     check('hidden-tab resume guard is byte-identical across the four vaft files', () => {
@@ -11007,6 +11388,43 @@ function pauseEdgeLog() {
             assert.strictEqual(g.pauseLogState.lastEl, w, 'element tracking must follow capped pauses too');
             assert.strictEqual(logs.filter((m) => m.includes('Video paused')).length, 20 + 1, 'first 20, then every 20th');
             g.notePauseEdge(null, 'pause');// never throws
+        });
+    }
+    for (const file of VAFT) {
+        check(file + ': the pause probe names who called pause(), or says the browser paused it', () => {
+            // 68.5.133: switching tabs paused the stream while Twitch's player still reported Playing.
+            const block = blocks[file];
+            assert.ok(block, 'no block');
+            let now = 5000; const logs = [];
+            class FakeMedia {}
+            let realCalls = 0;
+            FakeMedia.prototype.pause = function () { realCalls++; return 'real'; };
+            const make = (Media) => new Function('isDocumentHidden', 'playerBufferState', 'playerForMonitoringBuffering', 'console', 'Date', 'isPlayerBufferingPause', 'HTMLMediaElement', 'maskAsNative',
+                block + '\n return { notePauseEdge, pauseCallState, describePauseCaller };')(
+                () => true, { inAdBreak: false, adBreakEndedAt: 0 }, null, { log: (m) => logs.push(String(m)) }, { now: () => now }, () => false, Media, (fn) => fn);
+            const g = make(FakeMedia);
+            assert.strictEqual(g.pauseCallState.installed, true);
+            const chrome = 'Error\n    at HTMLVideoElement.<anonymous> (VM12349:5480:40)\n    at e.pause (https://assets.twitch.tv/assets/player-core-variant-b-607b9ae704b88cf0339c.js:1:2345)\n'
+                + '    at t.onVisibility (https://assets.twitch.tv/assets/34609-c805adcc696027891f29.js?x=1:1:99)\n    at chrome-extension://abcdefghijklmnop/content.js:10:5';
+            assert.strictEqual(g.describePauseCaller(chrome, 'VM12349 (a userscript or eval)'),
+                'player-core-variant-b-607b9ae704b88cf0339c.js < 34609-c805adcc696027891f29.js < extension abcdefghijklmnop');
+            const firefox = 'pause@moz-extension://1234-abcd/probe.js:3:7\nonHidden@https://assets.twitch.tv/assets/x.js:1:2\n';
+            assert.strictEqual(g.describePauseCaller(firefox, ''), 'extension 1234-abcd < x.js');
+            assert.strictEqual(g.describePauseCaller('Error\n    at <anonymous>', ''), 'page script (no file in the stack)');
+            const v = { readyState: 4, currentTime: 10 };
+            assert.strictEqual(FakeMedia.prototype.pause.call(v), 'real', 'the real pause still runs');
+            assert.strictEqual(realCalls, 1);
+            g.pauseCallState.stack = chrome;// Node's own stack has no URL frames
+            g.pauseCallState.own = 'VM12349 (a userscript or eval)';// what the install reads off its own stack in a browser
+            g.notePauseEdge(v, 'pause');
+            assert.ok(/, pause\(\) called from player-core-variant-b-[0-9a-f]+\.js < /.test(logs[0]), logs[0]);
+            now += 5000;
+            g.notePauseEdge(v, 'pause');
+            assert.ok(/, no pause\(\) call from page script \(the browser paused it\)$/.test(logs[1]), logs[1]);
+            const bare = make(undefined);
+            assert.strictEqual(bare.pauseCallState.installed, false, 'no HTMLMediaElement: nothing installed, nothing claimed');
+            bare.notePauseEdge(v, 'pause');
+            assert.ok(!/pause\(\) call/.test(logs[2]), logs[2]);
         });
     }
     check('pause/play edge helper is byte-identical across the four vaft files', () => {
@@ -11253,14 +11671,18 @@ function bufferingPauseNotIntent() {
             assert.strictEqual(mk('Playing', false)(), false);
             assert.strictEqual(fn(null)(), false, 'no player found');
             assert.strictEqual(fn({ player: { getState: () => { throw new Error('x'); }, isPaused: () => false } })(), false, 'never throws');
-            // The check sits after the own-pause and hidden-tab returns, right before the intent is set.
-            // Fork build: in the testing pair the ad-owned pause check follows it, then recordUserPause(false)
-            // sets the intent (see the fork's own pause-listener test).
-            const next = file.includes('testing')
-                ? "                        if (!DisableAdOwnedResume && !isDocumentHidden() && isAdOwnedPauseContext()) {\n"
-                : "                        playerBufferState.userPauseIntent = true;\n";
-            assert.ok(src.includes("                            scheduleBackgroundResume(video);\n                            return;\n                        }\n                        if (isPlayerBufferingPause()) {\n                            return;// Twitch's player paused its own element while buffering: not user intent\n                        }\n" + next),
-                'the buffering return must guard the user-intent line');
+            // The check sits after the own-pause return and BEFORE the hidden-tab branch (68.5.121): a buffering pause
+            // in a hidden tab must neither start a resume chain nor use a strike, and must not set the intent.
+            // Fork build: in the testing pair the listener ends in recordUserPause(false), after the ad-owned check,
+            // instead of setting the intent inline; the fork's explicit-interaction check comes before this one.
+            const edge = src.indexOf("notePauseEdge(video, 'pause');");
+            const intent = file.includes('testing') ? '                        recordUserPause(false);\n' : 'playerBufferState.userPauseIntent = true;\n';
+            const end = src.indexOf(intent, edge);
+            assert.ok(edge > 0 && end > edge && end - edge < 4000, 'pause listener not found');
+            const hook = src.slice(edge, end);
+            const buf = hook.indexOf('if (isPlayerBufferingPause()) {'), hid = hook.indexOf('if (isDocumentHidden() && !DisableBackgroundResume) {');
+            assert.ok(buf > 0 && hid > buf, 'the buffering return must come before the hidden-tab branch');
+            assert.ok(/if \(isPlayerBufferingPause\(\)\) \{[^}]*return;\s*\}/.test(hook), 'the buffering branch must return');
         });
     }
     check('isPlayerBufferingPause is byte-identical across the four vaft files', () => {
@@ -11269,13 +11691,18 @@ function bufferingPauseNotIntent() {
     });
 }
 
-// Signed-out backup tokens (testing 715.0.71, opt-in): jackboykin/changeover b71972f, #338. Backup
+// Signed-out backup tokens (opt-in; testing 715.0.71, release 68.5.124): jackboykin/changeover b71972f,
+// #338, #370 (vaft sent backup tokens without the login by accident until 68.5.29). Backup
 // token requests drop the login, integrity token AND the page's Client-Session-Id (changeover keeps
 // that one), and send their own random device ID. The ad-tracking events stay signed in. Runs the
 // shipped gqlRequest and captures the headers it hands the main thread.
 function signedOutBackupTokens() {
-    const TESTING = ['vaft/vaft_testing.user.js', 'vaft/vaft-testing-ublock-origin.js'];
-    for (const file of TESTING) {
+    const FILES = ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js', 'vaft/vaft_testing.user.js', 'vaft/vaft-testing-ublock-origin.js'];
+    check('signed-out backup tokens: gqlRequest is byte-identical in all four vaft files', () => {
+        const texts = FILES.map((f) => extractFunction(f, 'gqlRequest'));
+        for (let i = 1; i < texts.length; i++) assert.strictEqual(texts[i], texts[0], FILES[i]);
+    });
+    for (const file of FILES) {
         check(file + ': signed-out backup tokens send no login, integrity or session headers', () => {
             const fn = new Function('postMessage', extractFunction(file, 'gqlRequest')
                 + `\nlet pendingFetchRequests = new Map(); let ClientID = 'cid'; let GQLDeviceID = 'page-device';
@@ -11294,24 +11721,272 @@ function signedOutBackupTokens() {
             assert.notStrictEqual(sent[1]['X-Device-Id'], 'page-device', 'never the page\'s own device ID');
             assert.strictEqual(sent[2]['X-Device-Id'], sent[1]['X-Device-Id'], 'kept for the worker\'s lifetime');
         });
-        check(file + ': only backup tokens go signed out, opt-in by the exact string true, and injected', () => {
+        check(file + ': only backup tokens go signed out, on by default (68.5.126), off only by the exact string false, and injected', () => {
             const src = read(file);
-            assert.ok(src.includes('scope.BackupTokensSignedOut = false;'), 'default off');
+            assert.ok(src.includes('scope.BackupTokensSignedOut = true;'), 'default on');
             assert.ok(src.includes('return gqlRequest(body, BackupTokensSignedOut === true);'), 'getAccessToken passes the flag');
             assert.ok(src.includes('gqlRequest(batch).then('), 'the ad-tracking events stay signed in');
             assert.ok(src.includes('                    BackupTokensSignedOut = ${BackupTokensSignedOut};\n'), 'injected into the worker');
             const at = src.indexOf("const lsBackupTokensSignedOut = localStorage.getItem('twitchAdSolutions_backupTokensSignedOut');");
             const block = src.slice(at, src.indexOf('const lsHideAdOverlay', at));
-            const run = (v) => { const logs = []; const on = new Function('localStorage', 'console', 'let BackupTokensSignedOut = false;\n' + block + '\nreturn BackupTokensSignedOut;')(
+            const run = (v) => { const logs = []; const on = new Function('localStorage', 'console', 'let BackupTokensSignedOut = true;\n' + block + '\nreturn BackupTokensSignedOut;')(
                 { getItem: () => v }, { log: (m) => logs.push(String(m)) }); return { on, logs }; };
-            assert.deepStrictEqual([run(null).on, run(null).logs.length, run('false').on, run('false').logs.length], [false, 0, false, 0]);
-            assert.ok(run('true').on && /SIGNED OUT/.test(run('true').logs[0]));
-            assert.ok(!run('yes').on && /ignored, so backup tokens stay signed in/.test(run('yes').logs[0]));
+            assert.deepStrictEqual([run(null).on, run(null).logs.length, run('true').on, run('true').logs.length], [true, 0, true, 0], 'unset and the old opt-in: on, silently');
+            assert.ok(!run('false').on && /Signed-out backup tokens DISABLED/.test(run('false').logs[0]));
+            assert.ok(run('yes').on && /stays ON; set it to the exact string false/.test(run('yes').logs[0]));
         });
     }
-    check('release vaft does not carry signed-out backup tokens', () => {
-        for (const f of ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js']) {
-            assert.ok(!read(f).includes('BackupTokensSignedOut'), f);
-        }
-    });
+}
+
+// TTV-AB 34.0.1 (bf1b2f23) diagnostics in the vaft testing pair (715.0.85), log-only: a live video's
+// timeline falling back on the same element, and requests to Twitch/Amazon ad servers other than the
+// CSAI host. Runs the shipped helpers.
+function ttvab34Diagnostics() {
+    const TESTING = ['vaft/vaft_testing.user.js', 'vaft/vaft-testing-ublock-origin.js'];
+    for (const file of TESTING) {
+        check(file + ': a timeline restart on the same live element is logged; a new element, a small step or a non-live page is not', () => {
+            const src = read(file);
+            const a = src.indexOf('    const timelineRestartState = {');
+            const b = src.indexOf('    const frozenPictureState = {', a);
+            assert.ok(a > 0 && b > a, 'helper not found');
+            assert.ok(src.includes('                noteFrozenPicture(video);\n                noteTimelineRestart(video);\n'), 'tick call missing');
+            let now = 1000000, hidden = false; const logs = [];
+            const pbs = { isLive: true, inAdBreak: false, adBreakEndedAt: now - 30000, lastReloadAt: 0 };
+            const g = new Function('playerBufferState', 'isDocumentHidden', 'console', 'Date', 'document',
+                src.slice(a, b) + '\nreturn noteTimelineRestart;')(pbs, () => hidden, { log: (m) => logs.push(m) }, { now: () => now },
+                { hasFocus: () => true });
+            const v = { currentTime: 500, readyState: 4, currentSrc: 'blob:a' };
+            g(v); v.currentTime = 502; g(v);
+            v.currentTime = 498; g(v);// 4s back: under the 5s threshold
+            assert.strictEqual(logs.length, 0, 'a small step back is not a restart');
+            v.currentTime = 3; v.currentSrc = 'blob:b'; now += 2000; g(v);
+            assert.strictEqual(logs.length, 1);
+            assert.ok(/Video timeline restarted \(#1\) at 3\.0s after playing to 498\.0s, on a new video source, readyState 4, page visible and focused, 32\.0s after the last ad break$/.test(logs[0]), logs[0]);
+            const w = { currentTime: 0, readyState: 1, currentSrc: 'blob:c' };
+            v.currentTime = 900; g(v); g(w);// a new element rebaselines
+            assert.strictEqual(logs.length, 1, 'a new element is not a restart');
+            w.currentTime = 600; g(w); pbs.lastReloadAt = now - 1500; pbs.inAdBreak = true; w.currentTime = 1; g(w);
+            assert.ok(/at 1\.0s after playing to 600\.0s, on the same video source, readyState 1, page visible and focused, during an ad break, 1\.5s after a vaft reload$/.test(logs[1]), logs[1]);
+            pbs.isLive = false; w.currentTime = 700; g(w); w.currentTime = 1; g(w);
+            assert.strictEqual(logs.length, 2, 'not live: nothing');
+            pbs.isLive = true;
+            for (let i = 0; i < 40; i++) { w.currentTime = 100; g(w); w.currentTime = 1; g(w); }
+            assert.strictEqual(logs.length, 20, 'at most 20 per page');
+            g(null); g({});// never throws
+        });
+        check(file + ': other ad servers are named host-exact, without query or IDs, once per address per 10 minutes', () => {
+            let now = 5000000; const logs = [];
+            const fn = new Function('console', 'Date', 'location',
+                csaiHostDecls(file) + '\n' + otherAdServerDecls(file) + '\nconst playerBufferState = { inAdBreak: true };\nreturn { describeOtherAdServerRequest, logOtherAdServerAnswer };');
+            const g = fn({ log: (m) => logs.push(m) }, { now: () => now }, { href: 'https://www.twitch.tv/x' });
+            const d = g.describeOtherAdServerRequest;
+            assert.strictEqual(d('https://edge.ads.twitch.tv/ads?bp=midroll'), '', 'the CSAI host is left to its own counter');
+            assert.strictEqual(d('https://example.com/r?u=https://ads.twitch.tv/x'), '', 'host-exact, never a substring');
+            assert.strictEqual(d('http://ads.twitch.tv/x'), '', 'https only');
+            assert.strictEqual(d('https://ads.twitch.tv.evil.com/x'), '');
+            assert.strictEqual(d('https://www.twitch.tv/'), '');
+            assert.strictEqual(d('https://c.amazon-adsystem.com/e/dtb/bid?src=600&u=secret'), 'c.amazon-adsystem.com/e/dtb/bid');
+            assert.strictEqual(d('https://c.amazon-adsystem.com/e/dtb/bid?x=2'), '', 'once per address per 10 minutes');
+            assert.strictEqual(d(new URL('https://spade.ads.twitch.tv/v1/1234567890/0123456789abcdef/x/y/z')), 'spade.ads.twitch.tv/v1/*/*/x/*', 'ID-like parts read *');
+            assert.strictEqual(d(new Request('https://ADS.TWITCH.TV/q')), 'ads.twitch.tv/q', 'a Request, and the host in capitals');
+            now += 600001;
+            assert.strictEqual(d('https://c.amazon-adsystem.com/e/dtb/bid'), 'c.amazon-adsystem.com/e/dtb/bid', 'again after 10 minutes');
+            g.logOtherAdServerAnswer('c.amazon-adsystem.com/e/dtb/bid', 'fetch', 200, 'application/json; charset=utf-8');
+            g.logOtherAdServerAnswer('x.ads.twitch.tv/v', 'xhr', 0, '');
+            assert.strictEqual(logs[0], '[AD DEBUG] Ad server c.amazon-adsystem.com/e/dtb/bid (fetch) answered HTTP 200 (application/json), during an ad break');
+            assert.strictEqual(logs[1], '[AD DEBUG] Ad server x.ads.twitch.tv/v (xhr) failed before a response (blocked or network), during an ad break');
+            assert.strictEqual(d(undefined), '');
+            assert.strictEqual(d('https://ads.twitch.tv/%zz'), 'ads.twitch.tv/*');
+        });
+    }
+}
+
+// The buffer monitor's pause/play stall fix (68.5.125 / 715.0.86): 3 frozen ticks are not enough on their
+// own; the freeze must also have lasted PlayerBufferingMinStallMs of wall time. 3 ticks at 600ms is ~1.2s,
+// an ordinary wait for the next segment at the live edge, and on 2026-12-09 each such fire sent the
+// playhead back to 0 for 2s. Runs the shipped gate on a fake clock.
+function stallFixMinDuration() {
+    const START = '                            playerBufferState.numSame++;\n';
+    for (const file of VAFT) {
+        check(file + ': the stall fix waits for PlayerBufferingMinStallMs of freeze, not just 3 ticks', () => {
+            const src = read(file);
+            assert.ok(src.includes('        scope.PlayerBufferingMinStallMs = 4000;'), 'option declared at 4000');
+            assert.ok(src.includes("        stallFirstAt: 0,"), 'declared on playerBufferState');
+            const a = src.indexOf(START);
+            assert.ok(a > 0 && src.indexOf(START, a + 1) < 0, 'one increment site');
+            const end = src.indexOf('>= PlayerBufferingMinStallMs) {', a);
+            assert.ok(end > a, 'gate not found');
+            const gate = src.slice(a, end + '>= PlayerBufferingMinStallMs) {'.length) + ' return true; } return false;';
+            let now = 0;
+            const tick = new Function('playerBufferState', 'PlayerBufferingSameStateCount', 'PlayerBufferingMinStallMs', 'Date', gate);
+            const pbs = { numSame: 0, stallFirstAt: 0 };
+            const D = { now: () => now };
+            const fired = [];
+            for (let i = 0; i < 10; i++) { now = i * 600; if (tick(pbs, 3, 4000, D)) { fired.push(now); pbs.numSame = 0; } }
+            assert.deepStrictEqual(fired, [4200], 'first tick at least 4s after the first frozen one');
+            // a reset (the playhead moved) restarts the clock
+            pbs.numSame = 0; now = 10000; tick(pbs, 3, 4000, D); now = 13900; pbs.numSame = 0; tick(pbs, 3, 4000, D);
+            now = 17800;
+            assert.strictEqual(tick(pbs, 3, 4000, D), false, 'only 3.9s since the run restarted');
+            now = 17900;
+            assert.strictEqual(tick(pbs, 3, 4000, D), true);
+            // throttled ticks (1800ms): 3 ticks already span 3.6s, so the 4th fires
+            const t = { numSame: 0, stallFirstAt: 0 }; const f2 = [];
+            for (let i = 0; i < 6; i++) { now = 100000 + i * 1800; if (tick(t, 3, 4000, D)) { f2.push(i); t.numSame = 0; } }
+            assert.deepStrictEqual(f2, [3]);
+        });
+    }
+}
+
+// 68.5.127 re-review: a clean backup dated >20s behind main is passed over in the search loop, so the search
+// tries the next type instead of committing it and then holding main for the rest of the break (testing never
+// re-searches once main is held). processM3U8 has no harness, so the decision is sliced out as shipped.
+function behindBackupSkipped() {
+    const START = '                                    const backupHasAds = hasAdTags(m3u8Text)';
+    const END = "                                        console.log('[AD DEBUG] Backup stream (' + playerType + ') has no ad but runs '";
+    for (const file of VAFT) {
+        check(file + ': a clean backup dated more than 20s behind main is skipped in the search loop; within 20s it is used', () => {
+            const src = read(file);
+            const a = src.indexOf(START);
+            const e = src.indexOf(END, a);
+            assert.ok(a > 0 && e > a, 'decision not found');
+            const b = src.indexOf('}\n', e) + 2;
+            const block = src.slice(a, b);
+            assert.ok(src.includes('if ((backupUsable && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= playerTypesToTry.length - 1)) {'),
+                'the commit condition must read backupUsable');
+            const EDGE = Date.parse('2026-12-09T03:00:00.000Z');
+            const pl = (edge, ads) => '#EXTM3U\n' + (ads ? '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"\n' : '')
+                + (edge ? '#EXT-X-PROGRAM-DATE-TIME:' + new Date(edge).toISOString() + '\n' : '') + '#EXTINF:2.000,live\nhttps://x/a.ts\n';
+            const run = (o) => {
+                const logs = []; const si = { BreakCommitNotes: o.notes || new Set() };
+                const r = new Function('textStr', 'm3u8Text', 'isEnhanced', 'IsAdStrippingEnabled', 'EarlyAdRelease', 'streamInfo', 'playerType', 'console',
+                    extractFunction(file, 'getPlaylistEdgeMs')
+                    + "\nconst hasAdTags = (t) => t.includes('twitch-stitched-ad'); const getLiveMarkerAdOver = () => ({ over: false });\n"
+                    + block + '\nreturn { backupUsable, backupHasAds };')(
+                    pl(o.main, true), pl(o.backup, o.ads), !!o.enhanced, o.stripping !== false, true, si, 'autoplay', { log: (m) => logs.push(String(m)) });
+                return Object.assign(r, { logs, si });
+            };
+            const behind = run({ main: EDGE, backup: EDGE - 63600 });
+            assert.strictEqual(behind.backupUsable, false);
+            assert.strictEqual(behind.backupHasAds, false, 'still counted as having no ad, so it is not recorded as ad-laden');
+            assert.ok(/Backup stream \(autoplay\) has no ad but runs 63\.6s behind main — trying the next type$/.test(behind.logs[0]), behind.logs[0]);
+            assert.strictEqual(run({ main: EDGE, backup: EDGE - 63600, notes: behind.si.BreakCommitNotes }).logs.length, 0, 'once per type per break');
+            for (const [m, b] of [[EDGE, EDGE - 20000], [EDGE, EDGE - 3000], [EDGE, EDGE + 9000], [0, EDGE - 60000], [EDGE, 0]]) {
+                assert.strictEqual(run({ main: m, backup: b }).backupUsable, true, 'main ' + m + ' backup ' + b);
+            }
+            assert.strictEqual(run({ main: EDGE, backup: EDGE - 63600, enhanced: true }).backupUsable, true, 'HEVC/AV1: main cannot be held, so unchanged');
+            assert.strictEqual(run({ main: EDGE, backup: EDGE - 63600, stripping: false }).backupUsable, true, 'stripping off: unchanged');
+            const ad = run({ main: EDGE, backup: EDGE - 63600, ads: true });
+            assert.deepStrictEqual([ad.backupUsable, ad.backupHasAds, ad.logs.length], [false, true, 0], 'an ad-laden backup is not reported as behind');
+        });
+    }
+}
+
+// 68.5.128: the hole a switch to a backup leaves in the buffer is seeked past after one frozen tick, and the switch
+// itself is logged (where main's last segment ends against the backup's next one).
+function backupSwitchGap() {
+    const ranges = (list) => ({ length: list.length, start: (i) => list[i][0], end: (i) => list[i][1] });
+    for (const file of VAFT) {
+        const run = (video, ticks) => {
+            const src = read(file);
+            const at = src.indexOf('        if (playerBufferState.inAdBreak && !isActivelyStrippingAds && !DisableInAdGapSeek && playerForMonitoringBuffering');
+            let depth = 0, seen = false, end = -1;
+            for (let i = at; i < src.length; i++) { if (src[i] === '{') { depth++; seen = true; } else if (src[i] === '}') { depth--; if (seen && depth === 0) { end = i + 1; break; } } }
+            const v = Object.assign({ readyState: 2, paused: false, ended: false }, video);
+            const pbs = { inAdBreak: true, gapJumpStuckTicks: 0, gapJumpLastPosition: undefined, allBackupsAdLaden: false, inAdNudges: 0 };
+            const logs = [];
+            const pm = { state: { props: { content: { type: 'live' } } }, player: { getHTMLVideoElement: () => v } };
+            const tick = new Function('playerBufferState', 'isActivelyStrippingAds', 'DisableInAdGapSeek', 'playerForMonitoringBuffering', 'console', 'logRecoveryOutcome', 'nudgeStuckDecoder', src.slice(at, end));
+            for (let i = 0; i < ticks; i++) { tick(pbs, false, false, pm, { log: (m) => logs.push(m) }, () => {}, () => null); }
+            return { v, logs: logs.join('\n') };
+        };
+        check(file + ': the 2s hole a backup switch leaves at the playhead is seeked past after one frozen tick', () => {
+            const field = { currentTime: 1335.3, buffered: ranges([[1305.3, 1335.3], [1337.3, 1337.5]]) };
+            assert.strictEqual(run(field, 1).v.currentTime, 1335.3, 'the first tick only records a baseline');
+            const r = run(field, 2);
+            assert.ok(Math.abs(r.v.currentTime - 1337.35) < 1e-9, String(r.v.currentTime));
+            assert.ok(/frozen 1 ticks \(readyState 2\); seeking 2\.0s past gap to 1337\.3s/.test(r.logs), r.logs);
+            // A hole further on, or a playhead not at the end of its range: the 3-tick confirmation as before.
+            const far = { currentTime: 100.2, buffered: ranges([[90, 100.4], [126, 150]]) };
+            assert.strictEqual(run(far, 3).v.currentTime, 100.2);
+            assert.ok(run(far, 4).v.currentTime > 126);
+            const inside = { currentTime: 95, buffered: ranges([[90, 100.4], [101, 150]]) };
+            assert.strictEqual(run(inside, 3).v.currentTime, 95);
+            const nearHole = { currentTime: 99, buffered: ranges([[90, 100.4], [101, 150]]) };// a hole 2s on, but 1.4s of data still ahead
+            assert.strictEqual(run(nearHole, 3).v.currentTime, 99, 'only a playhead at the end of its range is seeked early');
+            assert.strictEqual(run(Object.assign({}, field, { readyState: 4 }), 4).v.currentTime, 1335.3, 'not while the player has data');
+        });
+        check(file + ': describeBackupSwitch says where the player lands on a backup, and is serialized', () => {
+            const fn = new Function(extractFunction(file, 'describeBackupSwitch') + '\nreturn describeBackupSwitch;')();
+            const T0 = Date.parse('2026-12-09T05:00:00.000Z');
+            const pl = (seq, startMs, n) => {
+                let t = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' + seq + '\n';
+                for (let i = 0; i < n; i++) { t += '#EXT-X-PROGRAM-DATE-TIME:' + new Date(startMs + i * 2000).toISOString() + '\n#EXTINF:2.000,live\nhttps://x/' + (seq + i) + '.ts\n'; }
+                return t;
+            };
+            const main = pl(100, T0, 5).replace('#EXTINF', '#EXT-X-TWITCH-PREFETCH:https://x/p1.ts\n#EXT-X-TWITCH-PREFETCH:https://x/p2.ts\n#EXTINF');// #100-#104, #104 starts T0+8s
+            assert.strictEqual(fn(main, pl(95, T0 - 10000, 14)), 'main\'s #104 is the backup\'s #104 by time (starting with it), so the numbering lines up; main listed 2 prefetch hint(s) beyond it');
+            assert.strictEqual(fn(main, pl(96, T0 - 10000, 14)), 'main\'s #104 is the backup\'s #105 by time (starting with it), so the numbering is 1 segment(s) ahead on the backup; main listed 2 prefetch hint(s) beyond it');
+            assert.strictEqual(fn(main, pl(5000, T0 - 10000, 14)), 'main\'s #104 is the backup\'s #5009 by time (starting with it), so the numbering is 4905 segment(s) ahead on the backup; main listed 2 prefetch hint(s) beyond it');
+            assert.strictEqual(fn(pl(100, T0, 5), pl(0, T0 - 70000, 4)), 'no backup segment is within 1s of main\'s #104: the nearest is #3, starting 72.0s before it (the backup lists #0-#3); main listed 0 prefetch hint(s) beyond it');
+            // Clocks a fraction of a segment apart (TTV-AB saw 11-12.7s between sessions): still matched, with the offset.
+            assert.strictEqual(fn(pl(100, T0, 5), pl(95, T0 - 9300, 14)), 'main\'s #104 is the backup\'s #104 by time (starting 0.7s after it), so the numbering lines up; main listed 0 prefetch hint(s) beyond it');
+            assert.strictEqual(fn(pl(100, T0, 5), pl(96, T0 - 10800, 14)), 'main\'s #104 is the backup\'s #105 by time (starting 0.8s before it), so the numbering is 1 segment(s) ahead on the backup; main listed 0 prefetch hint(s) beyond it');
+            assert.strictEqual(fn('', main), '');
+            assert.strictEqual(fn(null, undefined), '');
+            assert.strictEqual(extractFunction(file, 'describeBackupSwitch'), extractFunction(VAFT[0], 'describeBackupSwitch'));
+            const src = read(file);
+            assert.ok(src.includes('${describeBackupSwitch.toString()}'), 'serialized into the worker blob');
+            assert.ok(src.indexOf("const switchNote = describeBackupSwitch(textStr, backupM3u8);") < src.indexOf('                textStr = backupM3u8;\n                streamInfo.LastCommittedBackupPlayerType'), 'read main before it is replaced');
+        });
+    }
+}
+
+// 68.5.129: a player still stopped 6s after the stall fix's own pause/play gets one hard reload, at most once per 5
+// minutes; never for a viewer pause, Twitch's buffering pause, in an ad break, offline or on iOS.
+function stoppedPlayerReload() {
+    for (const file of VAFT) {
+        check(file + ': a player still stopped after the stall fix gets one hard reload; a viewer pause is left alone', () => {
+            const src = read(file);
+            const make = (env) => new Function('playerBufferState', 'getPlayerAndState', 'isPlayerBufferingPause', 'isOfflineNow', 'doTwitchPlayerTask', 'logRecoveryOutcome', 'iosSoftReload', 'console', 'setTimeout', 'clearTimeout', 'Date',
+                extractFunction(file, 'checkStoppedAfterStallFix') + '\nreturn checkStoppedAfterStallFix;')(
+                env.pbs, () => env.pm, () => !!env.buffering, () => !!env.offline, (...a) => env.tasks.push(a), (...a) => env.outcomes.push(a), !!env.ios,
+                { log: (m) => env.logs.push(String(m)) }, (fn, ms) => { env.timers.push({ fn, ms }); return env.timers.length; }, () => {}, { now: () => env.now });
+            const envFor = (o) => {
+                const video = { paused: o.paused !== false, ended: false, readyState: 4 };
+                return { pbs: { userPauseIntent: !!o.intent, inAdBreak: !!o.inAd }, pm: { player: { getHTMLVideoElement: () => video, getState: () => o.state || 'Ready' } }, video,
+                    buffering: o.buffering, offline: o.offline, ios: o.ios, now: 1000000, tasks: [], outcomes: [], logs: [], timers: [] };
+            };
+            const fire = (env) => { const t = env.timers[env.timers.length - 1]; t.fn(); return t.ms; };
+            const e = envFor({});
+            const check1 = make(e);
+            check1();
+            assert.strictEqual(fire(e), 6000);
+            assert.deepStrictEqual(e.tasks, [[false, true, 'early', true, true]]);
+            assert.strictEqual(e.logs[0], '[AD DEBUG] Player still stopped 6s after the stall fix (paused, state Ready, readyState 4) — hard reload');
+            assert.deepStrictEqual(e.outcomes, [['Stopped-player reload', 6000]]);
+            assert.strictEqual(e.timers.length, 1, 'one reload, no chain');
+            // Once per 5 minutes: a later stall fix within the window does not reload again; after it, it does.
+            e.now += 200000; check1(); fire(e);
+            assert.strictEqual(e.tasks.length, 1);
+            e.now += 101000; check1(); fire(e);
+            assert.strictEqual(e.tasks.length, 2);
+            for (const [o, why] of [[{ paused: false }, 'playing'], [{ intent: true }, 'the viewer paused'], [{ inAd: true }, 'in an ad break'],
+                [{ buffering: true }, "Twitch's buffering pause"], [{ offline: true }, 'offline'], [{ ios: true }, 'iOS']]) {
+                const x = envFor(o); make(x)(); fire(x);
+                assert.deepStrictEqual([x.tasks.length, x.logs.length], [0, 0], why);
+            }
+            const idle = envFor({ paused: false, state: 'Idle' }); make(idle)(); fire(idle);
+            assert.strictEqual(idle.tasks.length, 1, 'Idle counts as stopped');
+            assert.ok(src.includes('doTwitchPlayerTask(isPausePlay, isReload);\n                                if (isPausePlay) { checkStoppedAfterStallFix(); }'), 'armed by the stall fix\'s pause/play only');
+            assert.strictEqual(extractFunction(file, 'checkStoppedAfterStallFix'), extractFunction(VAFT[0], 'checkStoppedAfterStallFix'));
+            if (!/testing/.test(file)) {
+                const dt = extractFunction(file, 'doTwitchPlayerTask');
+                assert.ok(dt.startsWith('    function doTwitchPlayerTask(isPausePlay, isReload, reloadKind, forceReload, stoppedPlayer) {'));
+                assert.ok(/if \(wasPaused\) \{[\s\S]*?if \(playerBufferState\.userPauseIntent\) \{[\s\S]*?return;\n {12}\}\n[\s\S]*?if \(!stoppedPlayer\) \{/.test(dt),
+                    'only the stopped-player reload goes ahead on a paused player, after the viewer-pause check');
+                assert.strictEqual((src.match(/doTwitchPlayerTask\([^)]*, true, true\)/g) || []).length, 1, 'only checkStoppedAfterStallFix passes stoppedPlayer');
+            }
+        });
+    }
 }

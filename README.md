@@ -27,10 +27,10 @@ Alternatively:
 
 **There are better / easier to use methods in the above recommendations.**
 
-- vaft - [userscript](https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft.user.js) / [uBO scriptlet (userResourcesLocation)](https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js) / [uBO scriptlet (permalink)](https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/b646b4f9da63a59b31ab666c0104ee3c0987534d/vaft/vaft-ublock-origin.js)
+- vaft - [userscript](https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft.user.js) / [uBO scriptlet (userResourcesLocation)](https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js) / [uBO scriptlet (permalink)](https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/2b444692362e88f87cf40a3ff584aa4087b05813/vaft/vaft-ublock-origin.js)
   - Attempts to get a clean stream as fast as it can
   - If it fails to get a clean stream it removes ad segments (no playback until ad-free stream is found)
-- video-swap-new - [userscript](https://github.com/ryanbr/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js) / [uBO scriptlet (userResourcesLocation)](https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/master/video-swap-new/video-swap-new-ublock-origin.js) / [uBO scriptlet (permalink)](https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/b646b4f9da63a59b31ab666c0104ee3c0987534d/video-swap-new/video-swap-new-ublock-origin.js)
+- video-swap-new - [userscript](https://github.com/ryanbr/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js) / [uBO scriptlet (userResourcesLocation)](https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/master/video-swap-new/video-swap-new-ublock-origin.js) / [uBO scriptlet (permalink)](https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/2b444692362e88f87cf40a3ff584aa4087b05813/video-swap-new/video-swap-new-ublock-origin.js)
   - Attempts to get a clean stream
   - If it fails to get a clean stream it removes ad segments (no playback until ad-free stream is found)
   - Not recommended, `vaft` is a better script
@@ -108,6 +108,12 @@ The scripts support runtime configuration via `localStorage`. Set values in the 
 - Set to `false` to revert to the legacy sticky CSAI strip-first path. Use this if you're on a channel/network where backup fetches are unreliable and stripping native is preferable.
 - ⚠ **Bandwidth tradeoff**: extra token fetch on every ad break (~400ms first time per session, much less after `BackupEncodingsM3U8Cache` warms up).
 
+**`twitchAdSolutions_backupTokensSignedOut`** (default: `true` since v68.5.126, vaft only)
+- `true` - request the backup streams used during an ad break as a signed-out viewer: without your login, Twitch's integrity token or your session ID, and with a separate random device ID. Your own stream and everything else stay signed in.
+- `false` - request backup streams with your page's login, session and device headers (the behaviour from v68.5.29 to v68.5.125).
+- Signed in, the backups otherwise get the same ad as the stream you are watching; requested signed out, they got their own short ad or none, and the first break of a test on 2026-12-09 was blocked completely at full quality. vaft sent backup requests this way, by accident, until v68.5.29.
+- ⚠ Twitch can still link the requests to you by IP, and a signed-in page asking for signed-out streams may itself stand out. Sub-only and age-restricted channels get no signed-out backup. The debug log adds `, signed-out token` to the `Blocking ads (...)` line when it is used.
+
 ```js
 // Faster post-ad transition
 localStorage.setItem('twitchAdSolutions_reloadPlayerAfterAd', 'false');
@@ -127,6 +133,7 @@ localStorage.removeItem('twitchAdSolutions_reloadCooldownSeconds');
 localStorage.removeItem('twitchAdSolutions_disableReloadCap');
 localStorage.removeItem('twitchAdSolutions_preferLowQualityBackup');
 localStorage.removeItem('twitchAdSolutions_backupSwapFirst');
+localStorage.removeItem('twitchAdSolutions_backupTokensSignedOut');
 ```
 
 ## Known Extension Conflicts
