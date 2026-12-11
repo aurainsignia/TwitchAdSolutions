@@ -11189,47 +11189,98 @@ function forkVodStandIn() {
             assert.strictEqual(behind.skipped, 3, 'segments 1 to 3 are passed over');
             assert.deepStrictEqual(t.chooseVodSegments([], 3), { segments: [], skipped: 0 });
         });
-        check(file + ': covers the player only after 2s without a new frame, uncovers it after 1s of frames, and is heard only while it is what is seen', () => {
+        check(file + ': covers the player only after 2s without a sign of life, uncovers it after 1s of them, and is heard only while it is what is seen', () => {
             const t = load([extractFunction(file, 'decideVodStandInCover')], ['decideVodStandInCover'], constants);
-            let c = { activeTicks: 0, idleTicks: 0, visible: false, audible: false, done: false };
-            const tick = (input) => { c = t.decideVodStandInCover(c, Object.assign({ mainAdvanced: false, ready: true, needed: true, breakOverForMs: -1 }, input)); return c; };
-            for (let i = 0; i < 7; i++) { assert.strictEqual(tick({}).visible, false, 'idle tick ' + (i + 1)); }
-            assert.strictEqual(tick({}).visible, true, 'the 8th idle tick (2s) covers');
+            const fresh = () => ({ activeSince: 0, idleSince: 0, visible: false, audible: false, done: false });
+            let c = fresh();
+            let now = 100000;
+            const tick = (input, stepMs) => {
+                now += (stepMs === undefined ? 250 : stepMs);
+                c = t.decideVodStandInCover(c, Object.assign({ now: now, mainAdvanced: false, ready: true, needed: true, breakOverForMs: -1 }, input));
+                return c;
+            };
+            // The first idle tick starts the clock, so at 250ms a tick the 9th is 2s later.
+            for (let i = 0; i < 8; i++) { assert.strictEqual(tick({}).visible, false, 'idle tick ' + (i + 1)); }
+            assert.strictEqual(tick({}).visible, true, '2s without a sign of life covers');
             assert.strictEqual(c.audible, true);
-            // The player shows a frame: silent at once, uncovered after four such ticks (1s).
+            // The player shows life: silent at once, uncovered 1s later.
             assert.deepStrictEqual([tick({ mainAdvanced: true }).visible, c.audible], [true, false]);
-            tick({ mainAdvanced: true }); tick({ mainAdvanced: true });
+            tick({ mainAdvanced: true }); tick({ mainAdvanced: true }); tick({ mainAdvanced: true });
             assert.strictEqual(c.visible, true);
             assert.strictEqual(tick({ mainAdvanced: true }).visible, false);
             assert.strictEqual(c.done, false, 'the break is not over: kept for the next blank stretch');
-            // A single frame does not uncover it, and a player that keeps showing frames is never covered.
-            c = { activeTicks: 0, idleTicks: 8, visible: true, audible: true, done: false };
+            // A single sign of life does not uncover it, and a player that keeps showing them is never covered.
+            c = { activeSince: 0, idleSince: now - 5000, visible: true, audible: true, done: false };
             tick({ mainAdvanced: true });
             assert.deepStrictEqual([tick({}).visible, c.audible], [true, true]);
-            c = { activeTicks: 0, idleTicks: 0, visible: false, audible: false, done: false };
+            c = fresh();
             for (let i = 0; i < 100; i++) { assert.strictEqual(tick({ mainAdvanced: i % 7 !== 0 }).visible, false); }
+            // By the clock, not by ticks: a hidden tab's timers run once a second, and 2s is still 2s.
+            c = fresh();
+            assert.deepStrictEqual([tick({}, 1000).visible, tick({}, 1000).visible, tick({}, 1000).visible], [false, false, true]);
+            assert.deepStrictEqual([tick({ mainAdvanced: true }, 1000).visible, c.audible], [true, false]);
+            assert.strictEqual(tick({ mainAdvanced: true }, 1000).visible, false);
             // Not while it has nothing to show, and not once a clean backup makes it unneeded.
-            c = { activeTicks: 0, idleTicks: 0, visible: false, audible: false, done: false };
+            c = fresh();
             for (let i = 0; i < 20; i++) { assert.strictEqual(tick({ ready: false }).visible, false); }
             for (let i = 0; i < 20; i++) { assert.strictEqual(tick({ needed: false }).visible, false); }
             assert.strictEqual(tick({}).visible, true);
-            // After the break: done once the player has shown frames for 1s, or after 20s without them.
+            // After the break: done once the player has shown life for 1s, or after 20s without any.
             assert.strictEqual(tick({ breakOverForMs: 500 }).done, false);
             assert.strictEqual(c.visible, true, 'still covering while the player is blank');
-            tick({ breakOverForMs: 750, mainAdvanced: true }); tick({ breakOverForMs: 1000, mainAdvanced: true }); tick({ breakOverForMs: 1250, mainAdvanced: true });
-            assert.strictEqual(c.done, false);
-            assert.deepStrictEqual([tick({ breakOverForMs: 1500, mainAdvanced: true }).done, c.visible, c.audible], [true, false, false]);
-            c = { activeTicks: 0, idleTicks: 50, visible: true, audible: true, done: false };
+            for (let i = 0; i < 4; i++) { assert.strictEqual(tick({ breakOverForMs: 750 + i * 250, mainAdvanced: true }).done, false); }
+            assert.deepStrictEqual([tick({ breakOverForMs: 1750, mainAdvanced: true }).done, c.visible, c.audible], [true, false, false]);
+            c = { activeSince: 0, idleSince: now - 12000, visible: true, audible: true, done: false };
             assert.strictEqual(tick({ breakOverForMs: 20000 }).done, false);
             assert.strictEqual(tick({ breakOverForMs: 20001 }).done, true);
         });
-        check(file + ': starts when every backup has the ad, follows the break\'s end, and stops when the channel changes', () => {
+        check(file + ': in a hidden tab, where no frame is counted, the player\'s moving playhead is its sign of life', () => {
+            const t = load([extractFunction(file, 'readVodStandInMainSigns')], ['readVodStandInMainSigns']);
+            const main = { paused: false, currentTime: 10, frames: 100, getVideoPlaybackQuality() { return { totalVideoFrames: this.frames }; } };
+            const s = { mainEl: null, mainFrames: -1, mainPlayhead: 0 };
+            const none = { framesMoved: false, playheadMoved: false, advanced: false };
+            // The first sight of an element proves nothing, in either kind of tab.
+            assert.deepStrictEqual(t.readVodStandInMainSigns(s, main, false), none);
+            assert.deepStrictEqual([s.mainEl, s.mainFrames, s.mainPlayhead], [main, 100, 10]);
+            // Visible tab: new frames are the sign.
+            main.frames = 160; main.currentTime = 11;
+            assert.deepStrictEqual(t.readVodStandInMainSigns(s, main, false), { framesMoved: true, playheadMoved: true, advanced: true });
+            assert.deepStrictEqual(t.readVodStandInMainSigns(s, main, false), none, 'nothing moved: a blanked ad');
+            main.currentTime = 11.5;
+            assert.deepStrictEqual(t.readVodStandInMainSigns(s, main, false), { framesMoved: false, playheadMoved: true, advanced: false }, 'a visible tab is judged by its picture');
+            // Hidden tab: the decoder is suspended, the frame count stands still, the sound plays on.
+            main.currentTime = 12.5;
+            assert.deepStrictEqual(t.readVodStandInMainSigns(s, main, true), { framesMoved: false, playheadMoved: true, advanced: true });
+            assert.deepStrictEqual(t.readVodStandInMainSigns(s, main, true), none, 'a blanked ad holds the playhead still there too');
+            main.currentTime = 12.52;
+            assert.strictEqual(t.readVodStandInMainSigns(s, main, true).advanced, false, 'less than a frame or two of drift is not playback');
+            main.paused = true; main.currentTime = 40;
+            assert.strictEqual(t.readVodStandInMainSigns(s, main, true).advanced, false, 'a seek on a paused player is not playback');
+            main.paused = false; main.currentTime = 41;
+            assert.strictEqual(t.readVodStandInMainSigns(s, main, true).advanced, true);
+            // A browser that counts no frames: the playhead, in any tab.
+            const bare = { paused: false, currentTime: 5 };
+            assert.deepStrictEqual(t.readVodStandInMainSigns(s, bare, false), none, 'a new element starts over');
+            bare.currentTime = 6;
+            assert.deepStrictEqual(t.readVodStandInMainSigns(s, bare, false), { framesMoved: false, playheadMoved: true, advanced: true });
+            // No player element at all.
+            assert.deepStrictEqual(t.readVodStandInMainSigns(s, null, true), none);
+            assert.deepStrictEqual([s.mainEl, s.mainFrames, s.mainPlayhead], [null, -1, 0]);
+        });
+        check(file + ': the tick reads the tab\'s real visibility, and the stand-in is never heard while the player\'s own playhead moves', () => {
+            const tick = extractFunction(file, 'vodStandInTick');
+            assert.ok(tick.includes('const signs = readVodStandInMainSigns(s, main, isDocumentHidden());'), 'the real visibility, not the one vaft reports to the page');
+            assert.ok(tick.includes('s.cover = decideVodStandInCover(s.cover, { now: now, mainAdvanced: signs.advanced,'), 'the decision runs on the clock');
+            assert.ok(tick.includes('const wantMuted = !s.cover.audible || signs.playheadMoved || s.mutedByPolicy || !main || main.muted;'), 'two sounds 25s apart must never play together');
+            assert.ok(!/activeTicks|idleTicks/.test(src), 'no tick counts left: a hidden tab ticks once a second');
+        });
+        check(file + ': starts when every backup has the ad or the player is handed blanked ad segments, follows the break\'s end, and stops when the channel changes', () => {
             const prelude = 'const calls = []; let VodStandIn = true; const playerBufferState = { isLive: true }; const vodStandInState = { session: null };'
                 + ' let now = 5000; const Date = { now: () => now };'
-                + ' function startVodStandIn(ch) { calls.push(\'start:\' + ch); vodStandInState.session = { channel: ch, needed: true, breakOverAt: 0 }; }'
+                + ' function startVodStandIn(ch) { calls.push(\'start:\' + ch); vodStandInState.session = { channel: ch, needed: true, unneededSince: 0, breakOverAt: 0 }; }'
                 + ' function stopVodStandIn(reason) { calls.push(\'stop:\' + reason); vodStandInState.session = null; }'
-                + ' const setOn = (v) => { VodStandIn = v; }; const setLive = (v) => { playerBufferState.isLive = v; };';
-            const t = load([extractFunction(file, 'trackVodStandIn')], ['trackVodStandIn', 'calls', 'vodStandInState', 'setOn', 'setLive'], prelude);
+                + ' const setOn = (v) => { VodStandIn = v; }; const setLive = (v) => { playerBufferState.isLive = v; }; const setNow = (v) => { now = v; }; const clear = () => { vodStandInState.session = null; calls.length = 0; };';
+            const t = load([extractFunction(file, 'trackVodStandIn')], ['trackVodStandIn', 'calls', 'vodStandInState', 'setOn', 'setLive', 'setNow', 'clear'], prelude);
             t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: false, channelName: 'klean' });
             t.trackVodStandIn({ hasAds: false, allBackupsAdLaden: true, channelName: 'klean' });
             t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: true, channelName: '' });
@@ -11245,12 +11296,36 @@ function forkVodStandIn() {
             t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: false, channelName: 'klean' });
             assert.strictEqual(t.vodStandInState.session.needed, false, 'a clean backup mid-break: kept, but not shown');
             assert.strictEqual(t.vodStandInState.session.breakOverAt, 0);
+            assert.strictEqual(t.vodStandInState.session.unneededSince, 5000, 'and the time it stopped being needed is kept, for the tick to drop it');
+            t.setNow(7000);
+            t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: false, channelName: 'klean' });
+            assert.strictEqual(t.vodStandInState.session.unneededSince, 5000, 'the first time, not the latest');
+            t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: false, isStrippingAdSegments: true, channelName: 'klean' });
+            assert.deepStrictEqual([t.vodStandInState.session.needed, t.vodStandInState.session.unneededSince], [true, 0]);
+            t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: false, channelName: 'klean' });
+            t.setNow(5000);
             t.trackVodStandIn({ hasAds: false, allBackupsAdLaden: false, channelName: 'klean' });
             assert.strictEqual(t.vodStandInState.session.breakOverAt, 5000);
             t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: true, channelName: 'klean' });
             assert.deepStrictEqual([t.vodStandInState.session.breakOverAt, t.vodStandInState.session.needed], [0, true], 'the next break began before it was taken down');
             t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: true, channelName: 'someoneelse' });
             assert.deepStrictEqual(t.calls, ['start:klean', 'stop:the channel changed']);
+            // The banner's "stripping": the player is handed blanked ad segments, whatever the search found.
+            // Seen 2026-12-10: "Blocking ads (stripping) (autoplay)" over a black picture.
+            t.clear();
+            t.trackVodStandIn({ hasAds: false, isStrippingAdSegments: true, channelName: 'klean' });
+            assert.deepStrictEqual(t.calls, [], 'not outside a break');
+            t.trackVodStandIn({ hasAds: true, isStrippingAdSegments: true, allBackupsAdLaden: false, channelName: 'klean' });
+            assert.deepStrictEqual(t.calls, ['start:klean']);
+        });
+        check(file + ': stops fetching the recording once the player has had a stream without the ad for 10s', () => {
+            const tick = extractFunction(file, 'vodStandInTick');
+            assert.ok(/const VodStandInDropUnneededMs = 10000;/.test(constants));
+            const at = tick.indexOf('if (!s.cover.visible && !s.breakOverAt && s.unneededSince && now - s.unneededSince > VodStandInDropUnneededMs) {');
+            assert.ok(at > 0, 'never while it is what the viewer sees, and not after the break, which has its own ending');
+            assert.ok(tick.slice(at, at + 260).includes("stopVodStandIn('not needed: the player has a stream without the ad', false);"), 'not a failure: it may start again at once');
+            assert.ok(at > tick.indexOf('s.cover = decideVodStandInCover('), 'after the cover decision, so a covering stand-in is seen as one');
+            assert.ok(extractFunction(file, 'startVodStandIn').includes('needed: true, unneededSince: 0, breakOverAt: 0,'));
         });
         check(file + ': when the browser refuses sound before a click, it plays muted until the first click or key', () => {
             const listeners = {};

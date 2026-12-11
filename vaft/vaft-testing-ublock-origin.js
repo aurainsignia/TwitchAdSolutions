@@ -6012,11 +6012,12 @@ twitch-videoad.js text/javascript
     const VodStandInStartBackSeconds = 14;// start this far before the recording's end: the next segment is up to ~12s away
     const VodStandInPollMs = 2000;
     const VodStandInTickMs = 250;
-    const VodStandInShowAfterIdleTicks = 8;// main must show no new frame for 2s before the stand-in covers it
-    const VodStandInHideAfterActiveTicks = 4;// and is uncovered once it has shown new frames for 1s
+    const VodStandInShowAfterIdleMs = 2000;// the player must give no sign of life for this long before the stand-in covers it
+    const VodStandInHideAfterActiveMs = 1000;// and is uncovered once the player has shown life for this long
     const VodStandInKeepAfterBreakMs = 20000;// after the break, wait this long for main's frames before uncovering anyway
     const VodStandInRetryAfterFailMs = 30000;
     const VodStandInNoVodRetryMs = 600000;// a channel with no recording is asked again after 10 minutes
+    const VodStandInDropUnneededMs = 10000;// the player has had a stream without the ad for this long: stop fetching the recording
     // The element's own pauses go through the browser's pause(), taken here before the pause-source hook below wraps it,
     // so that hook's record of who last called pause() stays about the player.
     const vodStandInNativePause = (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype) ? HTMLMediaElement.prototype.pause : null;
@@ -6083,15 +6084,41 @@ twitch-videoad.js text/javascript
         if (fresh.length > 3) { return { segments: fresh.slice(-2), skipped: fresh[fresh.length - 2].seq - lastSeq - 1 }; }
         return { segments: fresh, skipped: 0 };
     }
+    // The player's signs of life since the last tick. A visible tab is judged by new frames. A hidden tab decodes
+    // no video, so its frame count stands still while the sound plays on (Firefox suspends background video):
+    // there the playhead is the sign. A blanked ad cannot move the playhead, as its segments hold no samples; in
+    // every blanked sample taken the playhead moved only where frames did. The same holds for a browser that
+    // counts no frames at all. Updates s.mainEl/mainFrames/mainPlayhead.
+    function readVodStandInMainSigns(s, main, hidden) {
+        let frames = -1;
+        try { if (main && typeof main.getVideoPlaybackQuality === 'function') { frames = main.getVideoPlaybackQuality().totalVideoFrames; } } catch {}
+        const playhead = main ? (Number(main.currentTime) || 0) : 0;
+        const same = !!main && main === s.mainEl;
+        const framesMoved = same && s.mainFrames >= 0 && frames > s.mainFrames;
+        const playheadMoved = same && !main.paused && playhead > s.mainPlayhead + 0.03;
+        s.mainEl = main;
+        s.mainFrames = frames;
+        s.mainPlayhead = playhead;
+        return { framesMoved: framesMoved, playheadMoved: playheadMoved, advanced: (hidden || frames < 0) ? playheadMoved : framesMoved };
+    }
     // One tick of the cover decision. Pure: (state, input) -> state. The stand-in covers the player only while
-    // the player shows no new frames, and gives it back as soon as it does.
+    // the player gives no sign of life, and gives it back as soon as it does. By the clock, not by ticks: a
+    // hidden tab's timers run once a second.
     function decideVodStandInCover(prev, input) {
-        const next = { activeTicks: prev.activeTicks, idleTicks: prev.idleTicks, visible: prev.visible, audible: false, done: false };
-        if (input.mainAdvanced) { next.activeTicks++; next.idleTicks = 0; } else { next.idleTicks++; next.activeTicks = 0; }
-        if (next.visible && next.activeTicks >= VodStandInHideAfterActiveTicks) { next.visible = false; }
-        if (!next.visible && input.ready && input.needed && next.idleTicks >= VodStandInShowAfterIdleTicks) { next.visible = true; }
-        next.audible = next.visible && next.activeTicks === 0;
-        if (input.breakOverForMs >= 0 && (next.activeTicks >= VodStandInHideAfterActiveTicks || input.breakOverForMs > VodStandInKeepAfterBreakMs)) { next.done = true; next.visible = false; next.audible = false; }
+        const next = { activeSince: prev.activeSince, idleSince: prev.idleSince, visible: prev.visible, audible: false, done: false };
+        if (input.mainAdvanced) {
+            if (!next.activeSince) { next.activeSince = input.now; }
+            next.idleSince = 0;
+        } else {
+            if (!next.idleSince) { next.idleSince = input.now; }
+            next.activeSince = 0;
+        }
+        const activeMs = next.activeSince ? input.now - next.activeSince : -1;
+        const idleMs = next.idleSince ? input.now - next.idleSince : -1;
+        if (next.visible && activeMs >= VodStandInHideAfterActiveMs) { next.visible = false; }
+        if (!next.visible && input.ready && input.needed && idleMs >= VodStandInShowAfterIdleMs) { next.visible = true; }
+        next.audible = next.visible && !next.activeSince;
+        if (input.breakOverForMs >= 0 && (activeMs >= VodStandInHideAfterActiveMs || input.breakOverForMs > VodStandInKeepAfterBreakMs)) { next.done = true; next.visible = false; next.audible = false; }
         return next;
     }
     function vodStandInPause(video) {
@@ -6225,7 +6252,7 @@ twitch-videoad.js text/javascript
         const s = vodStandInState.session = {
             channel: channelName, startedAt: now, abort: new AbortController(), stopped: false, host: null, video: null, ms: null, sb: null, objectUrl: '',
             mediaUrl: '', base: '', variant: null, streamStartMs: 0, mediaToStream: NaN, jumpToEnd: false, noteBehind: -1, lastSeq: -1, lastInit: '', appended: 0, bytes: 0, stalls: 0, lastAppendAt: 0, started: false, ready: false,
-            cover: { activeTicks: 0, idleTicks: 0, visible: false, audible: false, done: false }, mainEl: null, mainFrames: -1, needed: true, breakOverAt: 0,
+            cover: { activeSince: 0, idleSince: 0, visible: false, audible: false, done: false }, mainEl: null, mainFrames: -1, mainPlayhead: 0, needed: true, unneededSince: 0, breakOverAt: 0,
             shownMs: 0, shownSince: 0, firstShownAt: 0, mutedByPolicy: false, lastSlowLogAt: 0, waitingSince: 0, tickTimer: 0
         };
         vodStandInState.sessions++;
@@ -6357,20 +6384,21 @@ twitch-videoad.js text/javascript
         try {
             const now = Date.now();
             const main = getPlayerVideoElement();
-            let frames = -1;
-            try { if (main && typeof main.getVideoPlaybackQuality === 'function') { frames = main.getVideoPlaybackQuality().totalVideoFrames; } } catch {}
-            const mainAdvanced = !!main && main === s.mainEl && frames > s.mainFrames && s.mainFrames >= 0;
-            s.mainEl = main;
-            s.mainFrames = frames;
-            if (mainAdvanced && main.videoHeight >= 160) { vodStandInState.lastHeight = main.videoHeight; }
+            const signs = readVodStandInMainSigns(s, main, isDocumentHidden());
+            if (signs.framesMoved && main.videoHeight >= 160) { vodStandInState.lastHeight = main.videoHeight; }
             const v = s.video;
             s.ready = !!(s.started && v && v.readyState >= 3 && !v.paused);
             // No word from the worker for 15s: the stream was left or the player torn down.
             const workerSilent = playerBufferState.lastWorkerPollAt > 0 && now - playerBufferState.lastWorkerPollAt > 15000;
             const wasVisible = s.cover.visible;
-            s.cover = decideVodStandInCover(s.cover, { mainAdvanced: mainAdvanced, ready: s.ready, needed: s.needed, breakOverForMs: s.breakOverAt ? now - s.breakOverAt : -1 });
+            s.cover = decideVodStandInCover(s.cover, { now: now, mainAdvanced: signs.advanced, ready: s.ready, needed: s.needed, breakOverForMs: s.breakOverAt ? now - s.breakOverAt : -1 });
             if (s.cover.done || workerSilent) {
-                stopVodStandIn(workerSilent ? 'the stream\'s playlists stopped arriving' : (s.cover.activeTicks >= VodStandInHideAfterActiveTicks ? 'the player is showing frames again' : 'the break is over'), false);
+                stopVodStandIn(workerSilent ? 'the stream\'s playlists stopped arriving' : (s.cover.activeSince ? 'the player is playing again' : 'the break is over'), false);
+                return;
+            }
+            // The player has a stream without the ad: stop fetching the recording. It starts again if needed.
+            if (!s.cover.visible && !s.breakOverAt && s.unneededSince && now - s.unneededSince > VodStandInDropUnneededMs) {
+                stopVodStandIn('not needed: the player has a stream without the ad', false);
                 return;
             }
             if (!v) { return; }
@@ -6401,8 +6429,9 @@ twitch-videoad.js text/javascript
                 }
             }
             if (s.cover.visible && !s.host.isConnected) { vodStandInAttach(s); }
-            // Sound follows the player's own setting, and is on only while the stand-in is what the viewer sees.
-            const wantMuted = !s.cover.audible || s.mutedByPolicy || !main || main.muted;
+            // Sound follows the player's own setting, and is on only while the stand-in is what the viewer sees
+            // and the player's own playhead stands still: two sounds 25s apart are worse than none.
+            const wantMuted = !s.cover.audible || signs.playheadMoved || s.mutedByPolicy || !main || main.muted;
             if (v.muted !== wantMuted) { v.muted = wantMuted; }
             if (main && Math.abs(v.volume - main.volume) > 0.001) { v.volume = main.volume; }
             // An explicit pause by the viewer pauses the stand-in too; anything else leaves it playing.
@@ -6434,14 +6463,16 @@ twitch-videoad.js text/javascript
             stopVodStandIn('tick failed: ' + (err && err.message ? err.message : err), true);
         }
     }
-    // From the worker's banner update, once per playlist poll.
+    // From the worker's banner update, once per playlist poll. Needed while the player is handed blanked ad
+    // segments (the banner's "stripping"), or while every backup has the ad and main or one of them is held.
     function trackVodStandIn(data) {
         if (!VodStandIn) { return; }
-        const need = !!(data.hasAds && data.allBackupsAdLaden);
+        const need = !!(data.hasAds && (data.allBackupsAdLaden || data.isStrippingAdSegments));
         const s = vodStandInState.session;
         if (s) {
             if (data.channelName && data.channelName !== s.channel) { stopVodStandIn('the channel changed', false); return; }
             s.needed = need;
+            if (need) { s.unneededSince = 0; } else if (!s.unneededSince) { s.unneededSince = Date.now(); }
             if (data.hasAds) { s.breakOverAt = 0; } else if (!s.breakOverAt) { s.breakOverAt = Date.now(); }
             return;
         }
