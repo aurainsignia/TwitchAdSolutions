@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft-testing)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      715.3.1
+// @version      715.4.0
 // @description  Multiple solutions for blocking Twitch ads (vaft testing variant)
 // @updateURL    https://github.com/aurainsignia/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
 // @downloadURL  https://github.com/aurainsignia/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
@@ -48,7 +48,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 813;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 814;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -133,6 +133,7 @@
         scope.KeepSevenTvCompressor = true;// 7TV Next audio compressor keeper (testing, fork build): 7TV's compressor is per <video> and resets to its "enable by default" setting (off) every time the element is replaced, which 7TV itself does on every player setSrc()/load() once the compressor has touched the element. When you had it on, it is re-enabled (a synthetic click on 7TV's own button, at most 3 per reload) after a reload or resume issued here. Never touched when you left it off or turned it off. Default on. Set twitchAdSolutions_keep7tvCompressor=false to turn it OFF.
         scope.AvSyncTrace = true;// A/V sync trace (testing, fork build): [AV TRACE] logs every change of the playlist source handed to the player, BLANK_MP4 substitutions and per-track SourceBuffer ranges / timestampOffset changes during an ad break and for 30s after it. Default on. Set twitchAdSolutions_avSyncTrace=false to silence it. Call avSyncMark() in the console when you notice desync.
         scope.FieldLog = true;// Field log (testing, fork build): keeps the newest ~150K characters of vaft's [AD DEBUG] lines (page and worker) and, around each ad break and for any visible stall, a once-a-second sample of the <video> (playhead, readyState, frames, buffer, banner) in localStorage twitchAdSolutions_fieldLogData, across reloads. URLs are cut to their host, so no playlist or token is kept. Read it with copy(tasFieldLog()), clear it with tasFieldLogClear(). Default on; set twitchAdSolutions_fieldLog=false to turn it off.
+        scope.VodStandIn = true;// VOD stand-in (testing, fork build, default on; twitchAdSolutions_vodStandIn=false turns it off): while every backup stream carries the ad, play the broadcast's own recording (stream.archiveVideo, 5-14s behind live plus a 14s start margin) in a separate <video> laid over the player, and take it away when the player shows frames again. Fetched signed out; nothing is handed to Twitch's player
         scope.AvTraceBlankServed = 0;
         scope.AvTraceFailed = false;
         scope.SkipPlayerReloadOnHevc = false;// If true this will skip player reload on streams which have 2k/4k quality (if you enable this and you use the 2k/4k quality setting you'll get error #4000 / #3000 / spinning wheel on chrome based browsers). Despite the name, gates BOTH enhanced families (HEVC and AV1) since v674.
@@ -765,6 +766,7 @@
                         }
                         // Fork build: ad-owned pause handling follows the break's edges. Before the assignment below, which hides them.
                         try { trackAdBreakForResume(!!e.data.hasAds); } catch (err) { console.log('[AD DEBUG] Ad-owned pause tracking failed: ' + (err && err.message ? err.message : err)); }
+                        try { trackVodStandIn(e.data); } catch (err) { console.log('[AD DEBUG] VOD stand-in tracking failed: ' + (err && err.message ? err.message : err)); }
                         playerBufferState.inAdBreak = !!e.data.hasAds;
                         // Clear drift catch-up when ads start — don't run 1.1x during ad handling
                         if (e.data.hasAds && (driftCatchUpInterval || driftCatchUpTimeout)) {
@@ -4306,7 +4308,8 @@
             isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
             numStrippedAdSegments: streamInfo.NumStrippedAdSegments,
             activeBackupPlayerType: streamInfo.ActiveBackupPlayerType,
-            allBackupsAdLaden: streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0
+            allBackupsAdLaden: streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0,
+            channelName: streamInfo.ChannelName// for the VOD stand-in (fork build)
         });
         return textStr;
     }
@@ -5943,7 +5946,7 @@
         try {
             const s = String(text);
             const now = Date.now();
-            if (!s.startsWith('[V]') && !s.startsWith('[BANNER]') && !s.startsWith('=====')) {
+            if (!s.startsWith('[V]') && !s.startsWith('[S]') && !s.startsWith('[BANNER]') && !s.startsWith('=====')) {
                 const key = where + s.replace(/[0-9]+/g, '#');
                 const seen = fieldLogState.repeats.get(key);
                 if (seen && now - seen.at < 10000) {
@@ -6022,6 +6025,7 @@
         let breakEndedAt = 0;
         let stallSince = 0;
         let lastBanner = '';
+        let lastStandInFrames = -1;
         setInterval(() => {
             try { fieldLogFlushRepeats(); } catch {}
             try {
@@ -6034,6 +6038,16 @@
                     fieldLogAppend('page  ', '[BANNER] ' + (banner ? '"' + banner + '"' : 'hidden'));
                     lastBanner = banner;
                 }
+                try {
+                    const si = describeVodStandIn();
+                    if (si) {
+                        fieldLogAppend('page  ', '[S] ' + (si.visible ? 'shown' : 'hidden') + ' t=' + si.t.toFixed(1) + ' rs=' + si.rs + (si.paused ? ' PAUSED' : '') + ' f+' + (lastStandInFrames >= 0 ? si.frames - lastStandInFrames : '?')
+                            + ' ahead=' + si.ahead.toFixed(1) + ' h=' + si.h + (Number.isFinite(si.behind) ? ' behind=' + si.behind.toFixed(0) : '') + (si.muted ? ' muted' : '') + (si.stalls ? ' stalls=' + si.stalls : ''));
+                        lastStandInFrames = si.frames;
+                    } else {
+                        lastStandInFrames = -1;
+                    }
+                } catch {}
                 const inBreak = !!playerBufferState.inAdBreak;
                 if (wasInBreak && !inBreak) { breakEndedAt = now; }
                 wasInBreak = inBreak;
@@ -6070,6 +6084,475 @@
                 last = { el: v, frames: frames };
             } catch {}
         }, 1000);
+    }
+    // VOD stand-in (testing, fork build; twitchAdSolutions_vodStandIn, default on).
+    // Some channels run a commercial that Twitch stitches into every live session at once, whatever the player
+    // type, and into every session opened while it runs. Measured 2026-12-10 on klean, signed out, no browser:
+    // a 186s break of 9-10 ads about every 18 minutes; all 4 sessions already open got it in the same poll; 53
+    // playerType/platform pairs opened 2 minutes into it all carried it; sessions opened after it were clean.
+    // There is then no live playlist without the ad, and blanking it leaves a black picture for three minutes.
+    // The broadcast is also being recorded: stream.archiveVideo, status RECORDING. That recording's playlist is
+    // an fMP4 event playlist that gains a 10s segment every 10s, its newest segment ending 5-14s behind the
+    // broadcast clock, and it carried no ad and no discontinuity through the break. So while every backup has
+    // the ad, the recording is played in a separate <video> laid over the player, and removed when the player
+    // shows frames again. Twitch's player is never handed these segments: a wrong step there has frozen it for
+    // the rest of a break before (see the numbering check in the worker), while a wrong step here only puts the
+    // black picture back.
+    // The element lives in a closed shadow root, so no page script finds it by tag name and none of its media
+    // events reach the window listeners here or in Twitch's player. It never takes pointer input.
+    const VodStandInStartBackSeconds = 14;// start this far before the recording's end: the next segment is up to ~12s away
+    const VodStandInPollMs = 2000;
+    const VodStandInTickMs = 250;
+    const VodStandInShowAfterIdleTicks = 8;// main must show no new frame for 2s before the stand-in covers it
+    const VodStandInHideAfterActiveTicks = 4;// and is uncovered once it has shown new frames for 1s
+    const VodStandInKeepAfterBreakMs = 20000;// after the break, wait this long for main's frames before uncovering anyway
+    const VodStandInRetryAfterFailMs = 30000;
+    const VodStandInNoVodRetryMs = 600000;// a channel with no recording is asked again after 10 minutes
+    // The element's own pauses go through the browser's pause(), taken here before the pause-source hook below wraps it,
+    // so that hook's record of who last called pause() stays about the player.
+    const vodStandInNativePause = (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype) ? HTMLMediaElement.prototype.pause : null;
+    const vodStandInState = { session: null, lastFailAt: 0, noVodChannel: '', noVodAt: 0, deviceId: '', lastHeight: 0, sessions: 0 };
+    function parseVodMasterPlaylist(text) {
+        const variants = [];
+        const lines = String(text || '').split('\n');
+        for (let i = 0; i < lines.length - 1; i++) {
+            if (!lines[i].startsWith('#EXT-X-STREAM-INF:')) { continue; }
+            const attrs = lines[i];
+            const url = (lines[i + 1] || '').trim();
+            const res = attrs.match(/RESOLUTION=(\d+)x(\d+)/);// audio_only has none
+            if (!res || !/^https?:\/\//.test(url)) { continue; }
+            variants.push({
+                width: parseInt(res[1], 10),
+                height: parseInt(res[2], 10),
+                fps: parseFloat((attrs.match(/FRAME-RATE=([\d.]+)/) || [])[1]) || 0,
+                codecs: (attrs.match(/CODECS="([^"]+)"/) || [])[1] || '',
+                url: url
+            });
+        }
+        return variants;
+    }
+    // The tallest AVC variant no taller than the picture the viewer had; the tallest of all when that is unknown.
+    function pickVodVariant(variants, targetHeight) {
+        const usable = (variants || []).filter((v) => /(^|,)\s*avc1\./.test(v.codecs));
+        if (!usable.length) { return null; }
+        usable.sort((a, b) => (b.height - a.height) || (b.fps - a.fps));
+        if (!(targetHeight > 0)) { return usable[0]; }
+        return usable.find((v) => v.height <= targetHeight) || usable[usable.length - 1];
+    }
+    // The last `count` segments of a recording's media playlist, each with the init segment in force for it.
+    function parseVodMediaTail(text, count) {
+        const str = String(text || '');
+        let seq = parseInt((str.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10) || 0;
+        let init = '', duration = 0, total = 0, discontinuity = false;
+        const segments = [];
+        const lines = str.split('\n');
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i].trim();
+            if (!line) { continue; }
+            if (line.charCodeAt(0) === 35) {// '#'
+                if (line.startsWith('#EXTINF:')) { duration = parseFloat(line.slice(8)) || 0; }
+                else if (line.startsWith('#EXT-X-MAP:')) { init = (line.match(/URI="([^"]+)"/) || [])[1] || init; }
+                else if (line.startsWith('#EXT-X-DISCONTINUITY') && !line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE')) { discontinuity = true; }
+                continue;
+            }
+            segments.push({ seq: seq++, uri: line, duration: duration, start: total, init: init, discontinuity: discontinuity });
+            total += duration;
+            duration = 0;
+            discontinuity = false;
+            if (segments.length > count) { segments.shift(); }
+        }
+        return { segments: segments, total: total, ended: str.includes('#EXT-X-ENDLIST'), hasAds: /stitched-ad|X-TV-TWITCH-AD/.test(str) };
+    }
+    // Which of the listed segments to fetch next. The first time: the last two. After that: everything newer
+    // than the last one appended, or only the last two again when more than three are waiting (the tab was
+    // throttled or the network stalled), since catching up segment by segment would only fall further behind.
+    function chooseVodSegments(tailSegments, lastSeq) {
+        const segs = tailSegments || [];
+        if (!segs.length) { return { segments: [], skipped: 0 }; }
+        if (!(lastSeq >= 0)) { return { segments: segs.slice(-2), skipped: 0 }; }
+        const fresh = segs.filter((s) => s.seq > lastSeq);
+        if (fresh.length > 3) { return { segments: fresh.slice(-2), skipped: fresh[fresh.length - 2].seq - lastSeq - 1 }; }
+        return { segments: fresh, skipped: 0 };
+    }
+    // One tick of the cover decision. Pure: (state, input) -> state. The stand-in covers the player only while
+    // the player shows no new frames, and gives it back as soon as it does.
+    function decideVodStandInCover(prev, input) {
+        const next = { activeTicks: prev.activeTicks, idleTicks: prev.idleTicks, visible: prev.visible, audible: false, done: false };
+        if (input.mainAdvanced) { next.activeTicks++; next.idleTicks = 0; } else { next.idleTicks++; next.activeTicks = 0; }
+        if (next.visible && next.activeTicks >= VodStandInHideAfterActiveTicks) { next.visible = false; }
+        if (!next.visible && input.ready && input.needed && next.idleTicks >= VodStandInShowAfterIdleTicks) { next.visible = true; }
+        next.audible = next.visible && next.activeTicks === 0;
+        if (input.breakOverForMs >= 0 && (next.activeTicks >= VodStandInHideAfterActiveTicks || input.breakOverForMs > VodStandInKeepAfterBreakMs)) { next.done = true; next.visible = false; next.audible = false; }
+        return next;
+    }
+    function vodStandInPause(video) {
+        if (vodStandInNativePause) { vodStandInNativePause.call(video); } else { video.pause(); }
+    }
+    function vodStandInLog(text) { console.log('[AD DEBUG] VOD stand-in: ' + text); }
+    function vodStandInFetch(url, options, signal, timeoutMs) {
+        // Never with the login: no cookies, and the callers set no login header.
+        const controller = new AbortController();
+        const onAbort = () => controller.abort();
+        if (signal) { if (signal.aborted) { controller.abort(); } else { signal.addEventListener('abort', onAbort, { once: true }); } }
+        const timer = setTimeout(() => controller.abort(), timeoutMs || 15000);
+        const doFetch = (typeof window.realFetch === 'function') ? window.realFetch : window.fetch;
+        return doFetch.call(window, url, Object.assign({ credentials: 'omit', signal: controller.signal }, options || {})).finally(() => {
+            clearTimeout(timer);
+            if (signal) { signal.removeEventListener('abort', onAbort); }
+        });
+    }
+    function vodStandInGql(body, signal) {
+        if (!vodStandInState.deviceId) {
+            const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+            for (let i = 0; i < 32; i++) { vodStandInState.deviceId += chars.charAt(Math.floor(Math.random() * chars.length)); }
+        }
+        return vodStandInFetch('https://gql.twitch.tv/gql', {
+            method: 'POST',
+            headers: { 'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko', 'X-Device-Id': vodStandInState.deviceId, 'Content-Type': 'text/plain;charset=UTF-8' },
+            body: JSON.stringify(body)
+        }, signal, 10000).then((r) => r.json());
+    }
+    function vodStandInSleep(ms, signal) {
+        return new Promise((resolve) => {
+            const timer = setTimeout(done, ms);
+            function done() { clearTimeout(timer); if (signal) { signal.removeEventListener('abort', done); } resolve(); }
+            if (signal) { signal.addEventListener('abort', done, { once: true }); }
+        });
+    }
+    function vodStandInAppend(s, bytes) {
+        return new Promise((resolve, reject) => {
+            const sb = s.sb;
+            const cleanup = () => { sb.removeEventListener('updateend', onEnd); sb.removeEventListener('error', onError); };
+            const onEnd = () => { cleanup(); resolve(); };
+            const onError = () => { cleanup(); reject(new Error('the SourceBuffer rejected a segment')); };
+            sb.addEventListener('updateend', onEnd);
+            sb.addEventListener('error', onError);
+            try { sb.appendBuffer(bytes); } catch (err) { cleanup(); reject(err); }
+        });
+    }
+    function vodStandInTrim(s) {
+        // Keep 20s behind the playhead. Only between appends.
+        return new Promise((resolve) => {
+            try {
+                const v = s.video, sb = s.sb;
+                if (!sb || sb.updating || !v.buffered.length || !(v.currentTime - v.buffered.start(0) > 40)) { resolve(); return; }
+                const onEnd = () => { sb.removeEventListener('updateend', onEnd); resolve(); };
+                sb.addEventListener('updateend', onEnd);
+                sb.remove(0, v.currentTime - 20);
+            } catch { resolve(); }
+        });
+    }
+    function vodStandInBufferedAhead(v) {
+        try {
+            for (let i = 0; i < v.buffered.length; i++) {
+                if (v.buffered.start(i) <= v.currentTime + 0.15 && v.buffered.end(i) > v.currentTime) { return v.buffered.end(i) - v.currentTime; }
+            }
+        } catch {}
+        return 0;
+    }
+    function vodStandInBehindSeconds(s) {
+        // The playlist's running total is seconds into the broadcast; the media clock inside the segments is offset
+        // from it (-54s measured), so the offset is taken from each appended segment.
+        if (!(s.streamStartMs > 0) || !s.video || !Number.isFinite(s.mediaToStream) || !(s.video.currentTime > 0)) { return NaN; }
+        return (Date.now() - s.streamStartMs) / 1000 - (s.video.currentTime + s.mediaToStream);
+    }
+    // The line under the ad card while the stand-in covers the player; empty removes it.
+    function setVodStandInNote(text) {
+        try {
+            const notice = document.querySelector('.tas-adblock-overlay .player-adblock-notice');
+            if (!notice) { return; }
+            let note = notice.querySelector('.tas-vod-standin-note');
+            if (!text) { if (note) { note.remove(); } return; }
+            if (!note) { note = document.createElement('p'); note.className = 'tas-vod-standin-note'; notice.appendChild(note); }
+            if (note.textContent !== text) { note.textContent = text; }
+        } catch {}
+    }
+    // Builds the element. Inside the player root, after everything that is there now, so it paints over the
+    // player's <video> and under nothing of ours; pointer-events none, so every click still reaches Twitch's controls.
+    function vodStandInAttach(s) {
+        const root = (cachedPlayerRootDiv && cachedPlayerRootDiv.isConnected) ? cachedPlayerRootDiv : document.querySelector('.video-player');
+        const main = getPlayerVideoElement();
+        const parent = (main && main.parentElement) || root;
+        if (!parent) { return false; }
+        if (s.host && s.host.isConnected && s.host.parentElement === parent) { return true; }
+        if (!s.host) {
+            s.host = document.createElement('div');
+            s.host.className = 'tas-vod-standin';
+            s.host.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;display:none;background:#000;';
+            const shadow = s.host.attachShadow({ mode: 'closed' });
+            s.video = document.createElement('video');
+            s.video.style.cssText = 'display:block;width:100%;height:100%;object-fit:contain;background:#000;pointer-events:none;';
+            s.video.playsInline = true;
+            s.video.disablePictureInPicture = true;
+            s.video.muted = true;// until the cover decision makes it audible
+            s.video.__tasStandIn = true;
+            shadow.appendChild(s.video);
+        }
+        parent.appendChild(s.host);
+        return true;
+    }
+    function stopVodStandIn(reason, failed) {
+        const s = vodStandInState.session;
+        if (!s) { return; }
+        vodStandInState.session = null;
+        s.stopped = true;
+        try { s.abort.abort(); } catch {}
+        clearInterval(s.tickTimer);
+        const shownFor = s.shownMs + (s.shownSince ? Date.now() - s.shownSince : 0);
+        setVodStandInNote('');
+        try { if (s.video) { vodStandInPause(s.video); s.video.removeAttribute('src'); s.video.load(); } } catch {}
+        try { if (s.objectUrl) { URL.revokeObjectURL(s.objectUrl); } } catch {}
+        try { if (s.host) { s.host.remove(); } } catch {}
+        if (failed) { vodStandInState.lastFailAt = Date.now(); }
+        vodStandInLog((failed ? 'gave up — ' : 'ended — ') + reason + ' (shown ' + (shownFor / 1000).toFixed(1) + 's, ' + s.appended + ' segment(s), ' + (s.bytes / 1048576).toFixed(1) + ' MB, ' + s.stalls + ' stall(s)'
+            + (s.firstShownAt ? ', first shown ' + ((s.firstShownAt - s.startedAt) / 1000).toFixed(1) + 's after it was needed' : ', never shown') + ')');
+    }
+    function startVodStandIn(channelName) {
+        if (vodStandInState.session || !channelName) { return; }
+        const now = Date.now();
+        if (now - vodStandInState.lastFailAt < VodStandInRetryAfterFailMs) { return; }
+        if (vodStandInState.noVodChannel === channelName && now - vodStandInState.noVodAt < VodStandInNoVodRetryMs) { return; }
+        if (typeof MediaSource === 'undefined') { vodStandInState.lastFailAt = now; return; }
+        const s = vodStandInState.session = {
+            channel: channelName, startedAt: now, abort: new AbortController(), stopped: false, host: null, video: null, ms: null, sb: null, objectUrl: '',
+            mediaUrl: '', base: '', variant: null, streamStartMs: 0, mediaToStream: NaN, jumpToEnd: false, noteBehind: -1, lastSeq: -1, lastInit: '', appended: 0, bytes: 0, stalls: 0, lastAppendAt: 0, started: false, ready: false,
+            cover: { activeTicks: 0, idleTicks: 0, visible: false, audible: false, done: false }, mainEl: null, mainFrames: -1, needed: true, breakOverAt: 0,
+            shownMs: 0, shownSince: 0, firstShownAt: 0, mutedByPolicy: false, lastSlowLogAt: 0, waitingSince: 0, tickTimer: 0
+        };
+        vodStandInState.sessions++;
+        s.tickTimer = setInterval(vodStandInTick, VodStandInTickMs);
+        runVodStandIn(s).catch((err) => {
+            if (vodStandInState.session === s) { stopVodStandIn(err && err.message ? err.message : String(err), true); }
+        });
+    }
+    async function runVodStandIn(s) {
+        const signal = s.abort.signal;
+        const info = await vodStandInGql({ query: 'query($login:String!){user(login:$login){stream{id createdAt archiveVideo{id status}}}}', variables: { login: s.channel } }, signal);
+        const stream = info && info.data && info.data.user && info.data.user.stream;
+        const vod = stream && stream.archiveVideo;
+        if (!vod || !vod.id || vod.status !== 'RECORDING') {
+            vodStandInState.noVodChannel = s.channel;
+            vodStandInState.noVodAt = Date.now();
+            throw new Error(stream ? 'this broadcast is not being recorded (the channel keeps no VODs), so there is nothing to show' : 'the channel is not live by Twitch\'s API');
+        }
+        s.streamStartMs = Date.parse(stream.createdAt) || 0;
+        const tokenResponse = await vodStandInGql({
+            operationName: 'PlaybackAccessToken',
+            variables: { isLive: false, login: '', isVod: true, vodID: vod.id, playerType: 'site', platform: 'web' },
+            extensions: { persistedQuery: { version: 1, sha256Hash: 'ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9' } }
+        }, signal);
+        const token = tokenResponse && tokenResponse.data && tokenResponse.data.videoPlaybackAccessToken;
+        if (!token) { throw new Error('no playback token for the recording'); }
+        const params = new URLSearchParams({ allow_source: 'true', allow_audio_only: 'true', playlist_include_framerate: 'true', reassignments_supported: 'true', supported_codecs: 'avc1', cdm: 'wv',
+            player_backend: 'mediaplayer', p: String(Math.floor(Math.random() * 9999999)), sig: token.signature, token: token.value });
+        const masterResponse = await vodStandInFetch('https://usher.ttvnw.net/vod/' + vod.id + '.m3u8?' + params, null, signal, 10000);
+        if (masterResponse.status !== 200) {
+            if (masterResponse.status === 403) { vodStandInState.noVodChannel = s.channel; vodStandInState.noVodAt = Date.now(); }
+            throw new Error('the recording\'s playlist answered HTTP ' + masterResponse.status + (masterResponse.status === 403 ? ' (restricted, for example to subscribers)' : ''));
+        }
+        const variant = pickVodVariant(parseVodMasterPlaylist(await masterResponse.text()), vodStandInState.lastHeight);
+        if (!variant) { throw new Error('the recording lists no AVC variant'); }
+        const mime = 'video/mp4; codecs="' + variant.codecs + '"';
+        if (!MediaSource.isTypeSupported(mime)) { throw new Error('this browser cannot play ' + mime); }
+        s.variant = variant;
+        s.mediaUrl = variant.url;
+        s.base = variant.url.slice(0, variant.url.lastIndexOf('/') + 1);
+        if (!vodStandInAttach(s)) { throw new Error('no player element to cover'); }
+        s.ms = new MediaSource();
+        s.objectUrl = URL.createObjectURL(s.ms);
+        s.video.src = s.objectUrl;
+        await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('the MediaSource did not open')), 8000);
+            s.ms.addEventListener('sourceopen', () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+        if (s.stopped) { return; }
+        s.sb = s.ms.addSourceBuffer(mime);
+        s.video.addEventListener('error', () => {
+            if (vodStandInState.session === s) { const e = s.video.error; stopVodStandIn('media error ' + (e ? e.code + (e.message ? ' (' + e.message + ')' : '') : '?'), true); }
+        });
+        let failures = 0;
+        while (!s.stopped) {
+            try {
+                const listResponse = await vodStandInFetch(s.mediaUrl, { cache: 'no-store' }, signal, 10000);
+                if (listResponse.status !== 200) { throw new Error('playlist HTTP ' + listResponse.status); }
+                const tail = parseVodMediaTail(await listResponse.text(), 6);
+                if (tail.hasAds) { throw new Error('the recording\'s playlist carries ad markers'); }
+                const chosen = chooseVodSegments(tail.segments, s.lastSeq);
+                if (chosen.skipped > 0) { vodStandInLog('fell behind, skipping ' + chosen.skipped + ' segment(s) to stay near live'); s.jumpToEnd = true; }
+                for (const seg of chosen.segments) {
+                    if (s.stopped) { return; }
+                    if (seg.init && seg.init !== s.lastInit) {
+                        const initResponse = await vodStandInFetch(new URL(seg.init, s.base).href, null, signal, 10000);
+                        if (initResponse.status !== 200) { throw new Error('init segment HTTP ' + initResponse.status); }
+                        await vodStandInAppend(s, await initResponse.arrayBuffer());
+                        s.lastInit = seg.init;
+                    }
+                    const t0 = Date.now();
+                    const segResponse = await vodStandInFetch(new URL(seg.uri, s.base).href, null, signal, 30000);
+                    if (segResponse.status !== 200) { throw new Error('segment HTTP ' + segResponse.status); }
+                    const bytes = await segResponse.arrayBuffer();
+                    const took = Date.now() - t0;
+                    if (s.stopped) { return; }
+                    await vodStandInTrim(s);
+                    await vodStandInAppend(s, bytes);
+                    s.lastSeq = seg.seq;
+                    try { const sbuf = s.video.buffered; if (sbuf.length) { s.mediaToStream = (seg.start + seg.duration) - sbuf.end(sbuf.length - 1); } } catch {}
+                    s.appended++;
+                    s.bytes += bytes.byteLength;
+                    s.lastAppendAt = Date.now();
+                    if (took > seg.duration * 800 && Date.now() - s.lastSlowLogAt > 30000) {
+                        s.lastSlowLogAt = Date.now();
+                        vodStandInLog('a ' + seg.duration.toFixed(0) + 's segment (' + (bytes.byteLength / 1048576).toFixed(1) + ' MB) took ' + (took / 1000).toFixed(1) + 's to fetch — the connection is barely keeping up at ' + s.variant.height + 'p');
+                    }
+                }
+                if (!s.started && s.appended >= 1 && s.video.buffered.length) {
+                    const b = s.video.buffered;
+                    const end = b.end(b.length - 1);
+                    s.video.currentTime = Math.max(b.start(b.length - 1), end - VodStandInStartBackSeconds);
+                    s.started = true;
+                    vodStandInPlay(s);
+                    vodStandInLog('recording ' + s.variant.height + 'p' + (s.variant.fps ? Math.round(s.variant.fps) : '') + ' ready ' + ((Date.now() - s.startedAt) / 1000).toFixed(1) + 's after it was needed, starting '
+                        + (end - s.video.currentTime).toFixed(1) + 's before its end');
+                }
+                failures = 0;
+                if (tail.ended) { throw new Error('the recording has ended'); }
+            } catch (err) {
+                if (s.stopped) { return; }
+                failures++;
+                if (failures >= 4 || /ad markers|has ended|SourceBuffer/.test(err && err.message || '')) { throw err; }
+            }
+            await vodStandInSleep(VodStandInPollMs, signal);
+        }
+    }
+    function vodStandInPlay(s) {
+        try {
+            const p = s.video.play();
+            if (p && typeof p.catch === 'function') {
+                p.catch((err) => {
+                    // Autoplay policy: sound needs a user gesture on the page. Play without it until there is one.
+                    if (s.stopped || !err || err.name !== 'NotAllowedError' || s.mutedByPolicy) { return; }
+                    s.mutedByPolicy = true;
+                    s.video.muted = true;
+                    try { const p2 = s.video.play(); if (p2 && p2.catch) { p2.catch(() => {}); } } catch {}
+                    vodStandInLog('the browser would not start it with sound (no click on the page yet) — playing muted');
+                    const lift = () => { s.mutedByPolicy = false; window.removeEventListener('pointerdown', lift, true); window.removeEventListener('keydown', lift, true); };
+                    window.addEventListener('pointerdown', lift, true);
+                    window.addEventListener('keydown', lift, true);
+                });
+            }
+        } catch {}
+    }
+    function vodStandInTick() {
+        const s = vodStandInState.session;
+        if (!s || s.stopped) { return; }
+        try {
+            const now = Date.now();
+            const main = getPlayerVideoElement();
+            let frames = -1;
+            try { if (main && typeof main.getVideoPlaybackQuality === 'function') { frames = main.getVideoPlaybackQuality().totalVideoFrames; } } catch {}
+            const mainAdvanced = !!main && main === s.mainEl && frames > s.mainFrames && s.mainFrames >= 0;
+            s.mainEl = main;
+            s.mainFrames = frames;
+            if (mainAdvanced && main.videoHeight >= 160) { vodStandInState.lastHeight = main.videoHeight; }
+            const v = s.video;
+            s.ready = !!(s.started && v && v.readyState >= 3 && !v.paused);
+            // No word from the worker for 15s: the stream was left or the player torn down.
+            const workerSilent = playerBufferState.lastWorkerPollAt > 0 && now - playerBufferState.lastWorkerPollAt > 15000;
+            const wasVisible = s.cover.visible;
+            s.cover = decideVodStandInCover(s.cover, { mainAdvanced: mainAdvanced, ready: s.ready, needed: s.needed, breakOverForMs: s.breakOverAt ? now - s.breakOverAt : -1 });
+            if (s.cover.done || workerSilent) {
+                stopVodStandIn(workerSilent ? 'the stream\'s playlists stopped arriving' : (s.cover.activeTicks >= VodStandInHideAfterActiveTicks ? 'the player is showing frames again' : 'the break is over'), false);
+                return;
+            }
+            if (!v) { return; }
+            if (s.cover.visible !== wasVisible) {
+                if (s.cover.visible) {
+                    if (!vodStandInAttach(s)) { return; }
+                    s.shownSince = now;
+                    if (!s.firstShownAt) {
+                        s.firstShownAt = now;
+                        const behind = vodStandInBehindSeconds(s);
+                        vodStandInLog('covering the player ' + ((now - s.startedAt) / 1000).toFixed(1) + 's after it was needed' + (Number.isFinite(behind) ? ', about ' + behind.toFixed(0) + 's behind the broadcast' : ''));
+                    }
+                } else {
+                    s.shownMs += s.shownSince ? now - s.shownSince : 0;
+                    s.shownSince = 0;
+                    s.noteBehind = -1;
+                    setVodStandInNote('');
+                }
+                s.host.style.display = s.cover.visible ? 'block' : 'none';
+            }
+            if (s.cover.visible) {
+                // To the nearest 5s, so the line changes rarely. Chat runs ahead of the picture by this much.
+                const behindNow = vodStandInBehindSeconds(s);
+                const rounded = Number.isFinite(behindNow) ? Math.max(5, Math.round(behindNow / 5) * 5) : 0;
+                if (rounded !== s.noteBehind) {
+                    s.noteBehind = rounded;
+                    setVodStandInNote('Showing the stream from its recording' + (rounded ? ', about ' + rounded + 's behind live' : ''));
+                }
+            }
+            if (s.cover.visible && !s.host.isConnected) { vodStandInAttach(s); }
+            // Sound follows the player's own setting, and is on only while the stand-in is what the viewer sees.
+            const wantMuted = !s.cover.audible || s.mutedByPolicy || !main || main.muted;
+            if (v.muted !== wantMuted) { v.muted = wantMuted; }
+            if (main && Math.abs(v.volume - main.volume) > 0.001) { v.volume = main.volume; }
+            // An explicit pause by the viewer pauses the stand-in too; anything else leaves it playing.
+            const userPaused = !!(playerBufferState.userPauseIntent && playerBufferState.userPausedHadExplicitInteraction);
+            if (s.started) {
+                if (userPaused && !v.paused) { vodStandInPause(v); }
+                else if (!userPaused && v.paused) { vodStandInPlay(s); }
+            }
+            // Out of data: a stall. Past a hole in the data: step over it. Far behind its own end: step forward.
+            if (s.started && !userPaused) {
+                const ahead = vodStandInBufferedAhead(v);
+                if (ahead < 0.1) {
+                    if (!s.waitingSince) { s.waitingSince = now; s.stalls++; }
+                    const b = v.buffered;
+                    for (let i = 0; i < b.length; i++) {
+                        if (b.start(i) > v.currentTime + 0.1) { v.currentTime = b.start(i) + 0.05; break; }
+                    }
+                    if (now - s.waitingSince > 30000) { stopVodStandIn('no new part of the recording for 30s', true); return; }
+                } else {
+                    s.waitingSince = 0;
+                    if (s.jumpToEnd || ahead > 45) {
+                        s.jumpToEnd = false;
+                        const b = v.buffered;
+                        v.currentTime = Math.max(v.currentTime, b.end(b.length - 1) - VodStandInStartBackSeconds);
+                    }
+                }
+            }
+        } catch (err) {
+            stopVodStandIn('tick failed: ' + (err && err.message ? err.message : err), true);
+        }
+    }
+    // From the worker's banner update, once per playlist poll.
+    function trackVodStandIn(data) {
+        if (!VodStandIn) { return; }
+        const need = !!(data.hasAds && data.allBackupsAdLaden);
+        const s = vodStandInState.session;
+        if (s) {
+            if (data.channelName && data.channelName !== s.channel) { stopVodStandIn('the channel changed', false); return; }
+            s.needed = need;
+            if (data.hasAds) { s.breakOverAt = 0; } else if (!s.breakOverAt) { s.breakOverAt = Date.now(); }
+            return;
+        }
+        if (need && data.channelName && playerBufferState.isLive !== false) { startVodStandIn(data.channelName); }
+    }
+    // What the stand-in is doing, for the field log's sampler and for tests. Null when there is none.
+    function describeVodStandIn() {
+        const s = vodStandInState.session;
+        if (!s) { return null; }
+        const v = s.video;
+        let frames = 0;
+        try { if (v) { frames = v.getVideoPlaybackQuality().totalVideoFrames; } } catch {}
+        let sameBox = null;
+        try { const m = getPlayerVideoElement(); if (m && s.host && s.host.isConnected && s.cover.visible) { const a = m.getBoundingClientRect(), b = s.host.getBoundingClientRect(); sameBox = Math.abs(a.left - b.left) < 2 && Math.abs(a.top - b.top) < 2 && Math.abs(a.width - b.width) < 2 && Math.abs(a.height - b.height) < 2; } } catch {}
+        return {
+            visible: s.cover.visible, audible: s.cover.audible, started: s.started, ready: s.ready, needed: s.needed,
+            t: v ? +v.currentTime.toFixed(2) : 0, rs: v ? v.readyState : 0, paused: v ? v.paused : true, muted: v ? v.muted : true, volume: v ? +v.volume.toFixed(2) : 0,
+            frames: frames, h: v ? v.videoHeight : 0, ahead: v ? +vodStandInBufferedAhead(v).toFixed(1) : 0, behind: +vodStandInBehindSeconds(s).toFixed(1),
+            appended: s.appended, stalls: s.stalls, sameBox: sameBox
+        };
     }
     const pauseLogState = { count: 0, pausedAt: 0, logged: false, lastEl: null };
     function notePauseEdge(video, kind) {
@@ -7486,6 +7969,11 @@
             KeepSevenTvCompressor = false;
             console.log('[AD DEBUG] 7TV audio compressor keeper disabled via localStorage — a reload-reset compressor stays off until you toggle it');
         }
+        const lsVodStandIn = localStorage.getItem('twitchAdSolutions_vodStandIn');
+        if (lsVodStandIn === 'false') {
+            VodStandIn = false;
+            console.log('[AD DEBUG] VOD stand-in disabled via localStorage — while every backup stream has the ad, the picture stays blank until the break ends');
+        }
         const lsAvSyncTrace = localStorage.getItem('twitchAdSolutions_avSyncTrace');
         if (lsAvSyncTrace === 'false') {
             AvSyncTrace = false;
@@ -7656,4 +8144,5 @@
     window.allSegmentsAreAdSegments = () => {
         postTwitchWorkerMessage('AllSegmentsAreAdSegments');
     };
+    window.tasVodStandIn = () => describeVodStandIn();
 })();

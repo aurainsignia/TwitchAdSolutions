@@ -11097,6 +11097,196 @@ function forkSevenTvKeeper() {
     });
 }
 
+// VOD stand-in (fork build, 715.4.0). While every backup stream carries the ad, the broadcast's own
+// recording is played in a separate <video> over the player. Measured 2026-12-10 on klean: a 186s
+// commercial about every 18 minutes on every live session and all 53 playerType/platform pairs tried,
+// while the recording's playlist stayed ad-free and 5-14s behind the broadcast clock.
+function forkVodStandIn() {
+    console.log('\n--- fork: VOD stand-in ---');
+    for (const file of FORK_FILES) {
+        const src = read(file);
+        const constants = src.slice(src.indexOf('    const VodStandInStartBackSeconds ='), src.indexOf('    function parseVodMasterPlaylist('));
+        check(file + ': on by default, switched off by twitchAdSolutions_vodStandIn=false, and fed by every banner update', () => {
+            const opts = {};
+            load([extractFunction(file, 'declareOptions')], ['declareOptions']).declareOptions(opts);
+            assert.strictEqual(opts.VodStandIn, true);
+            assert.ok(src.includes("const lsVodStandIn = localStorage.getItem('twitchAdSolutions_vodStandIn');\n        if (lsVodStandIn === 'false') {\n            VodStandIn = false;"), 'the opt-out');
+            assert.ok(/allBackupsAdLaden: streamInfo\.AllBackupsAdLadenAt > 0 \|\| streamInfo\.MainHeldForAdsAt > 0,\n\s+channelName: streamInfo\.ChannelName/.test(src), 'the worker must name the channel');
+            assert.ok(src.includes('try { trackVodStandIn(e.data); } catch (err) {'), 'the page must follow the break');
+            assert.ok(src.includes('    window.tasVodStandIn = () => describeVodStandIn();\n'), 'the handle');
+            assert.ok(constants.length > 500 && !blobBody(src).includes('VodStandIn'), 'page scope only: nothing of it goes into the worker');
+        });
+        check(file + ': its element is out of the page\'s reach, starts muted, and its own pauses bypass the pause-source hook', () => {
+            const attach = extractFunction(file, 'vodStandInAttach');
+            assert.ok(attach.includes("attachShadow({ mode: 'closed' })"), 'a closed shadow root: not found by tag name, its media events never reach window listeners');
+            assert.ok(attach.includes('pointer-events:none'), 'clicks still reach Twitch\'s controls');
+            assert.ok(attach.includes('s.video.muted = true;'), 'silent until it is what the viewer sees');
+            // Declared before the hook that wraps HTMLMediaElement.prototype.pause, so it holds the browser's own.
+            const native = src.indexOf('    const vodStandInNativePause = ');
+            const hook = src.indexOf('            HTMLMediaElement.prototype.pause = maskAsNative(function() {');
+            assert.ok(native > 0 && hook > native, 'the native pause must be taken before the hook is installed');
+            const calls = (src.match(/s\.video\.pause\(\)|\bv\.pause\(\)/g) || []);
+            const block = src.slice(src.indexOf('    const VodStandInStartBackSeconds ='), src.indexOf('    const pauseLogState = {'));
+            assert.ok(!/\.video\.pause\(\)|\bv\.pause\(\)/.test(block.replace(extractFunction(file, 'vodStandInPause'), '')), 'every pause of the element goes through vodStandInPause');
+        });
+        check(file + ': requests carry no login — no cookies, no Authorization header', () => {
+            const seen = [];
+            const prelude = constants + ' const window = { realFetch: (url, options) => { seen.push({ url, options }); return Promise.resolve({ json: () => Promise.resolve({ ok: 1 }) }); } };'
+                + ' const setTimeout = () => 0; const clearTimeout = () => {};';
+            const t = new Function('seen', prelude + '\n' + extractFunction(file, 'vodStandInFetch') + '\n' + extractFunction(file, 'vodStandInGql') + '\nreturn { vodStandInGql, vodStandInFetch, vodStandInState };')(seen);
+            t.vodStandInGql({ query: 'x' }, null);
+            t.vodStandInFetch('https://example.invalid/a.mp4', null, null, 1000);
+            assert.strictEqual(seen.length, 2);
+            assert.strictEqual(seen[0].url, 'https://gql.twitch.tv/gql');
+            assert.deepStrictEqual(Object.keys(seen[0].options.headers).sort(), ['Client-ID', 'Content-Type', 'X-Device-Id']);
+            assert.strictEqual(seen[0].options.headers['X-Device-Id'].length, 32);
+            assert.strictEqual(seen[0].options.headers['X-Device-Id'], t.vodStandInState.deviceId, 'its own random device ID, kept for the page');
+            for (const call of seen) { assert.strictEqual(call.options.credentials, 'omit'); }
+            assert.ok(!/Authorization|AuthorizationHeader|Client-Integrity|ClientSession/.test(src.slice(src.indexOf('    const VodStandInStartBackSeconds ='), src.indexOf('    const pauseLogState = {'))), 'nothing of the login is referenced');
+        });
+        check(file + ': picks the tallest AVC variant no taller than the picture the viewer had', () => {
+            const t = load([extractFunction(file, 'parseVodMasterPlaylist'), extractFunction(file, 'pickVodVariant')], ['parseVodMasterPlaylist', 'pickVodVariant']);
+            const inf = (res, fps, codecs, name) => '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="' + name + '",NAME="' + name + '",AUTOSELECT=YES,DEFAULT=YES\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="' + codecs + '"' + (res ? ',RESOLUTION=' + res : '') + ',VIDEO="' + name + '"' + (fps ? ',FRAME-RATE=' + fps : '') + '\nhttps://cdn.example/' + name + '/index-dvr.m3u8';
+            const master = ['#EXTM3U', inf('1920x1080', '60.000', 'avc1.4D402A,mp4a.40.2', '1080p60'), inf('1280x720', '60.000', 'avc1.4D4020,mp4a.40.2', '720p60'), inf('852x480', '30.000', 'avc1.4D401F,mp4a.40.2', '480p30'),
+                inf('284x160', '30.000', 'avc1.4D400C,mp4a.40.2', '160p30'), inf('', '', 'mp4a.40.2', 'audio_only'), inf('2560x1440', '60.000', 'hev1.1.6.L150.90,mp4a.40.2', '1440p60')].join('\n');
+            const variants = t.parseVodMasterPlaylist(master);
+            assert.deepStrictEqual(variants.map((v) => v.height), [1080, 720, 480, 160, 1440], 'audio_only has no RESOLUTION and is left out');
+            assert.strictEqual(variants[0].url, 'https://cdn.example/1080p60/index-dvr.m3u8');
+            assert.strictEqual(variants[0].fps, 60);
+            assert.strictEqual(t.pickVodVariant(variants, 0).height, 1080, 'unknown picture: the tallest AVC one, never HEVC');
+            assert.strictEqual(t.pickVodVariant(variants, 1080).height, 1080);
+            assert.strictEqual(t.pickVodVariant(variants, 1079).height, 720);
+            assert.strictEqual(t.pickVodVariant(variants, 720).height, 720);
+            assert.strictEqual(t.pickVodVariant(variants, 100).height, 160, 'nothing that small: the smallest');
+            assert.strictEqual(t.pickVodVariant(variants.filter((v) => v.height === 1440), 1080), null, 'no AVC variant: none');
+            assert.deepStrictEqual(t.parseVodMasterPlaylist(''), []);
+        });
+        check(file + ': reads the end of the recording\'s playlist, each segment with its init segment and its place in the broadcast', () => {
+            const t = load([extractFunction(file, 'parseVodMediaTail'), extractFunction(file, 'chooseVodSegments')], ['parseVodMediaTail', 'chooseVodSegments']);
+            const list = ['#EXTM3U', '#EXT-X-VERSION:6', '#EXT-X-TARGETDURATION:10', '#EXT-X-PLAYLIST-TYPE:EVENT', '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-MAP:URI="init-0.mp4"',
+                '#EXTINF:10.000,', '0.mp4', '#EXTINF:10.000,', '1.mp4', '#EXTINF:10.000,', '2.mp4', '#EXTINF:4.500,', '3.mp4',
+                '#EXT-X-DISCONTINUITY', '#EXT-X-MAP:URI="init-1.mp4"', '#EXTINF:10.000,', '4.mp4', '#EXTINF:10.000,', '5.mp4', ''].join('\n');
+            const tail = t.parseVodMediaTail(list, 3);
+            assert.deepStrictEqual(tail.segments, [
+                { seq: 3, uri: '3.mp4', duration: 4.5, start: 30, init: 'init-0.mp4', discontinuity: false },
+                { seq: 4, uri: '4.mp4', duration: 10, start: 34.5, init: 'init-1.mp4', discontinuity: true },
+                { seq: 5, uri: '5.mp4', duration: 10, start: 44.5, init: 'init-1.mp4', discontinuity: false },
+            ]);
+            assert.strictEqual(tail.total, 54.5);
+            assert.strictEqual(tail.ended, false);
+            assert.strictEqual(tail.hasAds, false);
+            assert.strictEqual(t.parseVodMediaTail(list + '#EXT-X-ENDLIST\n', 3).ended, true);
+            assert.strictEqual(t.parseVodMediaTail(list.replace('#EXT-X-DISCONTINUITY', '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"'), 3).hasAds, true);
+            assert.strictEqual(t.parseVodMediaTail(list.replace('#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-MEDIA-SEQUENCE:100'), 1).segments[0].seq, 105);
+            // First time: the last two. Then only what is newer. More than three waiting: the last two again.
+            const all = t.parseVodMediaTail(list, 6).segments;
+            assert.deepStrictEqual(t.chooseVodSegments(all, -1).segments.map((s) => s.seq), [4, 5]);
+            assert.deepStrictEqual(t.chooseVodSegments(all, 4), { segments: [all[5]], skipped: 0 });
+            assert.deepStrictEqual(t.chooseVodSegments(all, 5), { segments: [], skipped: 0 });
+            assert.deepStrictEqual(t.chooseVodSegments(all, 2).segments.map((s) => s.seq), [3, 4, 5]);
+            const behind = t.chooseVodSegments(all, 0);
+            assert.deepStrictEqual(behind.segments.map((s) => s.seq), [4, 5]);
+            assert.strictEqual(behind.skipped, 3, 'segments 1 to 3 are passed over');
+            assert.deepStrictEqual(t.chooseVodSegments([], 3), { segments: [], skipped: 0 });
+        });
+        check(file + ': covers the player only after 2s without a new frame, uncovers it after 1s of frames, and is heard only while it is what is seen', () => {
+            const t = load([extractFunction(file, 'decideVodStandInCover')], ['decideVodStandInCover'], constants);
+            let c = { activeTicks: 0, idleTicks: 0, visible: false, audible: false, done: false };
+            const tick = (input) => { c = t.decideVodStandInCover(c, Object.assign({ mainAdvanced: false, ready: true, needed: true, breakOverForMs: -1 }, input)); return c; };
+            for (let i = 0; i < 7; i++) { assert.strictEqual(tick({}).visible, false, 'idle tick ' + (i + 1)); }
+            assert.strictEqual(tick({}).visible, true, 'the 8th idle tick (2s) covers');
+            assert.strictEqual(c.audible, true);
+            // The player shows a frame: silent at once, uncovered after four such ticks (1s).
+            assert.deepStrictEqual([tick({ mainAdvanced: true }).visible, c.audible], [true, false]);
+            tick({ mainAdvanced: true }); tick({ mainAdvanced: true });
+            assert.strictEqual(c.visible, true);
+            assert.strictEqual(tick({ mainAdvanced: true }).visible, false);
+            assert.strictEqual(c.done, false, 'the break is not over: kept for the next blank stretch');
+            // A single frame does not uncover it, and a player that keeps showing frames is never covered.
+            c = { activeTicks: 0, idleTicks: 8, visible: true, audible: true, done: false };
+            tick({ mainAdvanced: true });
+            assert.deepStrictEqual([tick({}).visible, c.audible], [true, true]);
+            c = { activeTicks: 0, idleTicks: 0, visible: false, audible: false, done: false };
+            for (let i = 0; i < 100; i++) { assert.strictEqual(tick({ mainAdvanced: i % 7 !== 0 }).visible, false); }
+            // Not while it has nothing to show, and not once a clean backup makes it unneeded.
+            c = { activeTicks: 0, idleTicks: 0, visible: false, audible: false, done: false };
+            for (let i = 0; i < 20; i++) { assert.strictEqual(tick({ ready: false }).visible, false); }
+            for (let i = 0; i < 20; i++) { assert.strictEqual(tick({ needed: false }).visible, false); }
+            assert.strictEqual(tick({}).visible, true);
+            // After the break: done once the player has shown frames for 1s, or after 20s without them.
+            assert.strictEqual(tick({ breakOverForMs: 500 }).done, false);
+            assert.strictEqual(c.visible, true, 'still covering while the player is blank');
+            tick({ breakOverForMs: 750, mainAdvanced: true }); tick({ breakOverForMs: 1000, mainAdvanced: true }); tick({ breakOverForMs: 1250, mainAdvanced: true });
+            assert.strictEqual(c.done, false);
+            assert.deepStrictEqual([tick({ breakOverForMs: 1500, mainAdvanced: true }).done, c.visible, c.audible], [true, false, false]);
+            c = { activeTicks: 0, idleTicks: 50, visible: true, audible: true, done: false };
+            assert.strictEqual(tick({ breakOverForMs: 20000 }).done, false);
+            assert.strictEqual(tick({ breakOverForMs: 20001 }).done, true);
+        });
+        check(file + ': starts when every backup has the ad, follows the break\'s end, and stops when the channel changes', () => {
+            const prelude = 'const calls = []; let VodStandIn = true; const playerBufferState = { isLive: true }; const vodStandInState = { session: null };'
+                + ' let now = 5000; const Date = { now: () => now };'
+                + ' function startVodStandIn(ch) { calls.push(\'start:\' + ch); vodStandInState.session = { channel: ch, needed: true, breakOverAt: 0 }; }'
+                + ' function stopVodStandIn(reason) { calls.push(\'stop:\' + reason); vodStandInState.session = null; }'
+                + ' const setOn = (v) => { VodStandIn = v; }; const setLive = (v) => { playerBufferState.isLive = v; };';
+            const t = load([extractFunction(file, 'trackVodStandIn')], ['trackVodStandIn', 'calls', 'vodStandInState', 'setOn', 'setLive'], prelude);
+            t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: false, channelName: 'klean' });
+            t.trackVodStandIn({ hasAds: false, allBackupsAdLaden: true, channelName: 'klean' });
+            t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: true, channelName: '' });
+            assert.deepStrictEqual(t.calls, [], 'a clean backup, no break, or no channel name: nothing');
+            t.setOn(false);
+            t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: true, channelName: 'klean' });
+            t.setOn(true); t.setLive(false);
+            t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: true, channelName: 'klean' });
+            assert.deepStrictEqual(t.calls, [], 'switched off, or the player is not on a live stream: nothing');
+            t.setLive(true);
+            t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: true, channelName: 'klean' });
+            assert.deepStrictEqual(t.calls, ['start:klean']);
+            t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: false, channelName: 'klean' });
+            assert.strictEqual(t.vodStandInState.session.needed, false, 'a clean backup mid-break: kept, but not shown');
+            assert.strictEqual(t.vodStandInState.session.breakOverAt, 0);
+            t.trackVodStandIn({ hasAds: false, allBackupsAdLaden: false, channelName: 'klean' });
+            assert.strictEqual(t.vodStandInState.session.breakOverAt, 5000);
+            t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: true, channelName: 'klean' });
+            assert.deepStrictEqual([t.vodStandInState.session.breakOverAt, t.vodStandInState.session.needed], [0, true], 'the next break began before it was taken down');
+            t.trackVodStandIn({ hasAds: true, allBackupsAdLaden: true, channelName: 'someoneelse' });
+            assert.deepStrictEqual(t.calls, ['start:klean', 'stop:the channel changed']);
+        });
+        check(file + ': when the browser refuses sound before a click, it plays muted until the first click or key', () => {
+            const listeners = {};
+            const prelude = 'const logs = []; const console = { log: (m) => logs.push(m) }; const window = { addEventListener: (type, fn) => { listeners[type] = fn; }, removeEventListener: (type) => { delete listeners[type]; } };';
+            const t = new Function('listeners', [prelude, extractFunction(file, 'vodStandInLog'), extractFunction(file, 'vodStandInPlay'), 'return { vodStandInPlay, logs };'].join(String.fromCharCode(10)))(listeners);
+            // Settled at once, so the test stays synchronous: check() cannot wait for a promise.
+            const settled = (err) => ({ catch: (fn) => { if (err) { fn(err); } } });
+            let plays = 0;
+            const refuse = Object.assign(new Error('blocked'), { name: 'NotAllowedError' });
+            const s = { stopped: false, mutedByPolicy: false, video: { muted: false, play() { plays++; return settled(this.muted ? null : refuse); } } };
+            t.vodStandInPlay(s);
+            assert.deepStrictEqual([plays, s.video.muted, s.mutedByPolicy], [2, true, true]);
+            assert.strictEqual(t.logs.length, 1);
+            assert.deepStrictEqual(Object.keys(listeners).sort(), ['keydown', 'pointerdown']);
+            listeners.pointerdown();
+            assert.strictEqual(s.mutedByPolicy, false, 'the next tick gives the sound back');
+            assert.deepStrictEqual(Object.keys(listeners), []);
+            // A play that is allowed changes nothing, and any other failure is left alone.
+            const ok = { stopped: false, mutedByPolicy: false, video: { muted: false, play() { return settled(null); } } };
+            t.vodStandInPlay(ok);
+            const other = { stopped: false, mutedByPolicy: false, video: { muted: false, play() { return settled(Object.assign(new Error('x'), { name: 'AbortError' })); } } };
+            t.vodStandInPlay(other);
+            assert.deepStrictEqual([ok.video.muted, ok.mutedByPolicy, other.video.muted, other.mutedByPolicy], [false, false, false, false]);
+        });
+        check(file + ': the field log keeps a line a second for it, never collapsed', () => {
+            assert.ok(src.includes("if (!s.startsWith('[V]') && !s.startsWith('[S]') && !s.startsWith('[BANNER]')"));
+            assert.ok(src.includes("fieldLogAppend('page  ', '[S] ' + (si.visible ? 'shown' : 'hidden')"));
+        });
+    }
+    check('fork: the VOD stand-in is byte-identical in the testing pair', () => {
+        const block = (f) => { const s = read(f); return s.slice(s.indexOf('    // VOD stand-in (testing, fork build; twitchAdSolutions_vodStandIn, default on).'), s.indexOf('    const pauseLogState = {')); };
+        assert.ok(block(FORK_FILES[0]).length > 20000);
+        assert.strictEqual(block(FORK_FILES[0]), block(FORK_FILES[1]));
+    });
+}
+
 // The fork's header. A userscript manager updates from @updateURL/@downloadURL: left on upstream's
 // address, the next upstream release would silently replace this build with one that has none of
 // the fork's features. An upstream merge rewrites these lines, so they are pinned.
@@ -11111,13 +11301,13 @@ function forkHeader() {
         assert.ok(!/ryanbr\/TwitchAdSolutions\/raw/.test(head), 'an update address still points at upstream');
         // Same @name and @namespace as the installed copy, so it is updated in place rather than installed beside it.
         assert.ok(head.includes('// @name         TwitchAdSolutions (vaft-testing)\n') && head.includes('// @namespace    https://github.com/ryanbr/TwitchAdSolutions\n'));
-        // Managers compare version segments numerically: above the fork's last (715.2.0) and upstream's 715.0.96.
+        // Managers compare version segments numerically: above the fork's last (715.3.1) and upstream's 715.0.96.
         const v = (head.match(/\/\/ @version\s+(\d+)\.(\d+)\.(\d+)\n/) || []).slice(1).map(Number);
-        assert.ok(v.length === 3 && (v[0] > 715 || (v[0] === 715 && v[1] >= 3)), '@version ' + v.join('.'));
+        assert.ok(v.length === 3 && (v[0] > 715 || (v[0] === 715 && v[1] >= 4)), '@version ' + v.join('.'));
         const internal = (f) => Number((read(f).match(/\n    const ourTwitchAdSolutionsVersion = (\d+);/) || [])[1]);
         assert.strictEqual(internal(FORK_FILES[0]), internal(FORK_FILES[1]), 'the pair must carry the same internal version');
         // Above upstream's testing 715.0.96 (811): the higher internal version wins when two copies run.
-        assert.ok(internal(FORK_FILES[0]) >= 812, 'internal version ' + internal(FORK_FILES[0]));
+        assert.ok(internal(FORK_FILES[0]) >= 814, 'internal version ' + internal(FORK_FILES[0]));
     });
 }
 
@@ -11380,6 +11570,7 @@ asyncChecks.then(() => {
     forkHeader();
     forkPlayLoopGuard();
     forkFieldLog();
+    forkVodStandIn();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
     process.exit(failed > 0 ? 1 : 0);
 });

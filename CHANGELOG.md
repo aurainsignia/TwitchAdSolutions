@@ -1,5 +1,21 @@
 ## Unreleased
 
+### Fork (aurainsignia): vaft-testing 715.4.0
+- **New: the stream stays on screen through an ad break that every backup carries** (VOD stand-in; `twitchAdSolutions_vodStandIn`, on by default, `false` turns it off). The broadcast's own recording is played in a separate `<video>` laid over the player, about 25s behind live, and removed when the player shows frames again.
+  - **Why:** on klean the picture was black for three minutes, about every 18 minutes. 715.3.1's field log showed nothing stuck: on 2026-12-10 at 18:31 the player sat blank for 188s and then played on its own, 1080p60, in step.
+  - **The break is on every live session.** Measured the same evening without a browser, signed out:
+    - A 186s commercial of 9 to 11 ads began at 18:47:07 and at 19:05:12, on all 4 sessions already open, in the same poll.
+    - Every session opened while it ran got the ad too, numbered from 0. That held for all 53 `playerType`/`platform` pairs tried two minutes in.
+    - Sessions opened after it ended were clean. So a viewer already watching has no clean live stream until their own ad ends.
+  - **The recording is not.** The broadcast is recorded as a VOD while live (`stream.archiveVideo`, status `RECORDING`). Its playlist is fMP4, gains a 10s segment every 10s, and ends 5 to 14s behind the broadcast clock. It carried no ad and no discontinuity through a break, and its segments can be fetched from twitch.tv without a login.
+  - **How it runs:** it starts once the worker reports every backup ad-laden, or main held (`allBackupsAdLaden`). It covers the player only after the player has shown no new frame for 2s, and uncovers it after 1s of frames. Sound follows the player's own volume and mute. The ad card adds `Showing the stream from its recording, about 25s behind live`.
+  - **Kept apart from Twitch's player:** the element sits in a closed shadow root, so no page script finds it and none of its media events reach the page's listeners. It takes no pointer input. Twitch's player is never handed these segments, so a failure here only puts the blank picture back.
+  - **Measured live, klean, Firefox 161, headless, 19:05 break (11 ads, 186s):** the recording was ready 0.9s after it was needed and covered the player 2.0s after. It then showed new frames in 187 of 187 sampled seconds at 1080p60, with no stall and 10 to 22s buffered ahead, 27s behind the broadcast. It came off 1s after the player's first live frame. The player went on at 1080p60, in step, with no reload.
+  - **Limits:** a channel that keeps no VODs, or keeps them for subscribers only, has no recording to show, and the break stays blank as before. The picture runs about 25s behind chat during the break and jumps forward when it ends. The first 2 to 5s of a break are still blank.
+- **Reloading the page during such a break starts it again.** A session opened while the commercial runs gets a full 186s of its own: the 18:31 page load was one, and sessions opened 80s later were already clean. The stand-in covers that case too.
+- **Field log:** `[S]` lines, one a second, sample the stand-in's own `<video>` beside the player's `[V]` lines. The worker's banner update now names the channel.
+- `ourTwitchAdSolutionsVersion` 814.
+
 ### Fork (aurainsignia): vaft-testing 715.3.1
 - **Fix: a Firefox-only play/pause loop in Twitch's player during ads.** It is set off when vaft called `play()` on a `<video>` that had never played: the post-reload resume, after a reload during an ad that left nothing to play.
   - **How the loop works:** Twitch's playback monitor takes a play event it did not start as a "native play call". It pauses the element and plays it again through `captureGesture`. On an element that has never played, `captureGesture` calls `play()` and `pause()` once more, and the monitor then clears its own "this play is mine" flag. So every play event after that reads as native, and since the element is paused again on every turn, the loop runs until something resets the player.
