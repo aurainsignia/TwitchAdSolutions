@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 814;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 815;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -5951,7 +5951,7 @@ twitch-videoad.js text/javascript
                     const si = describeVodStandIn();
                     if (si) {
                         fieldLogAppend('page  ', '[S] ' + (si.visible ? 'shown' : 'hidden') + ' t=' + si.t.toFixed(1) + ' rs=' + si.rs + (si.paused ? ' PAUSED' : '') + ' f+' + (lastStandInFrames >= 0 ? si.frames - lastStandInFrames : '?')
-                            + ' ahead=' + si.ahead.toFixed(1) + ' h=' + si.h + (Number.isFinite(si.behind) ? ' behind=' + si.behind.toFixed(0) : '') + (si.muted ? ' muted' : '') + (si.stalls ? ' stalls=' + si.stalls : ''));
+                            + ' ahead=' + si.ahead.toFixed(1) + ' h=' + si.h + (Number.isFinite(si.behind) ? ' behind=' + si.behind.toFixed(0) : '') + (si.muted ? ' muted' : ' vol=' + Math.round(si.volume * 100)) + (si.stalls ? ' stalls=' + si.stalls : ''));
                         lastStandInFrames = si.frames;
                     } else {
                         lastStandInFrames = -1;
@@ -6084,11 +6084,12 @@ twitch-videoad.js text/javascript
         if (fresh.length > 3) { return { segments: fresh.slice(-2), skipped: fresh[fresh.length - 2].seq - lastSeq - 1 }; }
         return { segments: fresh, skipped: 0 };
     }
-    // The player's signs of life since the last tick. A visible tab is judged by new frames. A hidden tab decodes
-    // no video, so its frame count stands still while the sound plays on (Firefox suspends background video):
-    // there the playhead is the sign. A blanked ad cannot move the playhead, as its segments hold no samples; in
-    // every blanked sample taken the playhead moved only where frames did. The same holds for a browser that
-    // counts no frames at all. Updates s.mainEl/mainFrames/mainPlayhead.
+    // The player's signs of life since the last tick. A visible tab is judged by new frames. A browser may stop
+    // decoding video in a hidden tab, which would hold the frame count still while the sound plays on, so there
+    // the playhead is the sign. (Firefox 161 kept counting frames in hidden tabs, headless and in a normal window,
+    // 2026-12-10: the two signs agreed in every sample.) A blanked ad cannot move the playhead, as its segments
+    // hold no samples; in every blanked sample taken the playhead moved only where frames did. The playhead also
+    // serves a browser that counts no frames at all. Updates s.mainEl/mainFrames/mainPlayhead.
     function readVodStandInMainSigns(s, main, hidden) {
         let frames = -1;
         try { if (main && typeof main.getVideoPlaybackQuality === 'function') { frames = main.getVideoPlaybackQuality().totalVideoFrames; } } catch {}
@@ -6253,7 +6254,7 @@ twitch-videoad.js text/javascript
             channel: channelName, startedAt: now, abort: new AbortController(), stopped: false, host: null, video: null, ms: null, sb: null, objectUrl: '',
             mediaUrl: '', base: '', variant: null, streamStartMs: 0, mediaToStream: NaN, jumpToEnd: false, noteBehind: -1, lastSeq: -1, lastInit: '', appended: 0, bytes: 0, stalls: 0, lastAppendAt: 0, started: false, ready: false,
             cover: { activeSince: 0, idleSince: 0, visible: false, audible: false, done: false }, mainEl: null, mainFrames: -1, mainPlayhead: 0, needed: true, unneededSince: 0, breakOverAt: 0,
-            shownMs: 0, shownSince: 0, firstShownAt: 0, mutedByPolicy: false, lastSlowLogAt: 0, waitingSince: 0, tickTimer: 0
+            shownMs: 0, shownSince: 0, firstShownAt: 0, mutedByPolicy: false, soundLogs: 0, lastSlowLogAt: 0, waitingSince: 0, tickTimer: 0
         };
         vodStandInState.sessions++;
         s.tickTimer = setInterval(vodStandInTick, VodStandInTickMs);
@@ -6378,6 +6379,14 @@ twitch-videoad.js text/javascript
             }
         } catch {}
     }
+    // Why the stand-in is silent, in the order the mute rule checks.
+    function describeVodStandInSilence(s, signs, main) {
+        if (!s.cover.visible) { return 'it is not on screen'; }
+        if (!s.cover.audible || signs.playheadMoved) { return 'the player\'s own sound is running again'; }
+        if (s.mutedByPolicy) { return 'the browser allows no sound before a click on the page'; }
+        if (!main) { return 'there is no player element to take the volume from'; }
+        return 'the player is muted';
+    }
     function vodStandInTick() {
         const s = vodStandInState.session;
         if (!s || s.stopped) { return; }
@@ -6432,8 +6441,15 @@ twitch-videoad.js text/javascript
             // Sound follows the player's own setting, and is on only while the stand-in is what the viewer sees
             // and the player's own playhead stands still: two sounds 25s apart are worse than none.
             const wantMuted = !s.cover.audible || signs.playheadMoved || s.mutedByPolicy || !main || main.muted;
-            if (v.muted !== wantMuted) { v.muted = wantMuted; }
             if (main && Math.abs(v.volume - main.volume) > 0.001) { v.volume = main.volume; }
+            if (v.muted !== wantMuted) {
+                v.muted = wantMuted;
+                // For the field log: silence is otherwise invisible there. A few lines a break, capped.
+                if (s.soundLogs < 12) {
+                    s.soundLogs++;
+                    vodStandInLog(wantMuted ? 'sound off — ' + describeVodStandInSilence(s, signs, main) : 'sound on at ' + Math.round(v.volume * 100) + '%, the player\'s own volume' + (isDocumentHidden() ? ' (tab in the background)' : ''));
+                }
+            }
             // An explicit pause by the viewer pauses the stand-in too; anything else leaves it playing.
             const userPaused = !!(playerBufferState.userPauseIntent && playerBufferState.userPausedHadExplicitInteraction);
             if (s.started) {

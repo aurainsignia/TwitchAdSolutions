@@ -11234,7 +11234,7 @@ function forkVodStandIn() {
             assert.strictEqual(tick({ breakOverForMs: 20000 }).done, false);
             assert.strictEqual(tick({ breakOverForMs: 20001 }).done, true);
         });
-        check(file + ': in a hidden tab, where no frame is counted, the player\'s moving playhead is its sign of life', () => {
+        check(file + ': in a hidden tab the player\'s moving playhead is its sign of life, whether or not frames are counted there', () => {
             const t = load([extractFunction(file, 'readVodStandInMainSigns')], ['readVodStandInMainSigns']);
             const main = { paused: false, currentTime: 10, frames: 100, getVideoPlaybackQuality() { return { totalVideoFrames: this.frames }; } };
             const s = { mainEl: null, mainFrames: -1, mainPlayhead: 0 };
@@ -11248,7 +11248,7 @@ function forkVodStandIn() {
             assert.deepStrictEqual(t.readVodStandInMainSigns(s, main, false), none, 'nothing moved: a blanked ad');
             main.currentTime = 11.5;
             assert.deepStrictEqual(t.readVodStandInMainSigns(s, main, false), { framesMoved: false, playheadMoved: true, advanced: false }, 'a visible tab is judged by its picture');
-            // Hidden tab: the decoder is suspended, the frame count stands still, the sound plays on.
+            // Hidden tab with the decoder suspended: the frame count stands still, the sound plays on.
             main.currentTime = 12.5;
             assert.deepStrictEqual(t.readVodStandInMainSigns(s, main, true), { framesMoved: false, playheadMoved: true, advanced: true });
             assert.deepStrictEqual(t.readVodStandInMainSigns(s, main, true), none, 'a blanked ad holds the playhead still there too');
@@ -11273,6 +11273,27 @@ function forkVodStandIn() {
             assert.ok(tick.includes('s.cover = decideVodStandInCover(s.cover, { now: now, mainAdvanced: signs.advanced,'), 'the decision runs on the clock');
             assert.ok(tick.includes('const wantMuted = !s.cover.audible || signs.playheadMoved || s.mutedByPolicy || !main || main.muted;'), 'two sounds 25s apart must never play together');
             assert.ok(!/activeTicks|idleTicks/.test(src), 'no tick counts left: a hidden tab ticks once a second');
+        });
+        check(file + ': the log says when its sound goes on and off, at what volume, and why it is silent', () => {
+            const t = load([extractFunction(file, 'describeVodStandInSilence')], ['describeVodStandInSilence']);
+            const on = { visible: true, audible: true };
+            const still = { playheadMoved: false };
+            const main = { muted: true };
+            assert.strictEqual(t.describeVodStandInSilence({ cover: { visible: false, audible: false }, mutedByPolicy: true }, still, null), 'it is not on screen');
+            assert.ok(/own sound is running again/.test(t.describeVodStandInSilence({ cover: { visible: true, audible: false }, mutedByPolicy: false }, still, main)));
+            assert.ok(/own sound is running again/.test(t.describeVodStandInSilence({ cover: on, mutedByPolicy: false }, { playheadMoved: true }, main)));
+            assert.ok(/no sound before a click/.test(t.describeVodStandInSilence({ cover: on, mutedByPolicy: true }, still, main)));
+            assert.ok(/no player element/.test(t.describeVodStandInSilence({ cover: on, mutedByPolicy: false }, still, null)));
+            assert.strictEqual(t.describeVodStandInSilence({ cover: on, mutedByPolicy: false }, still, main), 'the player is muted');
+            const tick = extractFunction(file, 'vodStandInTick');
+            const at = tick.indexOf('if (v.muted !== wantMuted) {');
+            assert.ok(at > 0 && tick.indexOf('v.volume = main.volume;') < at, 'the volume is taken before the line that reports it');
+            const body = tick.slice(at, at + 700);
+            assert.ok(body.includes('if (s.soundLogs < 12) {') && body.includes('s.soundLogs++;'), 'capped: a break needs two lines, a fault must not flood the log');
+            assert.ok(body.includes("'sound off — ' + describeVodStandInSilence(s, signs, main)"));
+            assert.ok(body.includes("'sound on at ' + Math.round(v.volume * 100) + '%"));
+            assert.ok(extractFunction(file, 'startVodStandIn').includes('soundLogs: 0,'));
+            assert.ok(src.includes("(si.muted ? ' muted' : ' vol=' + Math.round(si.volume * 100))"), 'each [S] sample carries the volume while it is not muted');
         });
         check(file + ': starts when every backup has the ad or the player is handed blanked ad segments, follows the break\'s end, and stops when the channel changes', () => {
             const prelude = 'const calls = []; let VodStandIn = true; const playerBufferState = { isLive: true }; const vodStandInState = { session: null };'
