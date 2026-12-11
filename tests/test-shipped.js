@@ -11292,7 +11292,7 @@ function forkVodStandInMpegTs() {
     }
 }
 
-// VOD stand-in in a background tab (fork build, 715.4.3). In a background tab Twitch's player stops fetching
+// VOD stand-in in a background tab (fork build, 715.4.3 and 715.4.4). In a background tab Twitch's player stops fetching
 // its playlist during a blanked break, and does not start after a player reload, until the tab is shown again.
 // The stand-in used to remove itself 15s after the last poll, which left the tab silent: 2h38m in the user's
 // Firefox on 2026-12-10, where the player sat paused through a 184s break until the tab was shown.
@@ -11302,7 +11302,7 @@ function forkVodStandInBackground() {
         const src = read(file);
         const constants = src.slice(src.indexOf('    const VodStandInStartBackSeconds ='), src.indexOf('    function parseVodMasterPlaylist('));
         check(file + ': in a background tab the stand-in outlives the worker\'s silence and the break\'s end; both clocks start when the tab is back', () => {
-            const t = load([extractFunction(file, 'vodStandInSilentMs'), extractFunction(file, 'decideVodStandInCover')], ['vodStandInSilentMs', 'decideVodStandInCover'], constants);
+            const t = load([extractFunction(file, 'vodStandInSilentMs'), extractFunction(file, 'armVodStandInHold'), extractFunction(file, 'isVodStandInChannelPage'), extractFunction(file, 'decideVodStandInCover')], ['vodStandInSilentMs', 'armVodStandInHold', 'isVodStandInChannelPage', 'decideVodStandInCover'], constants);
             assert.strictEqual(t.vodStandInSilentMs(100000, 0, 0), 0, 'no poll yet is not silence');
             assert.strictEqual(t.vodStandInSilentMs(100000, 80000, 0), 20000);
             assert.strictEqual(t.vodStandInSilentMs(100000, 80000, undefined), 20000);
@@ -11311,13 +11311,40 @@ function forkVodStandInBackground() {
             assert.strictEqual(t.vodStandInSilentMs(110000, 105000, 100000), 5000, 'a poll since then counts from the poll');
             const tick = extractFunction(file, 'vodStandInTick');
             assert.ok(tick.includes('const viewerPaused = !!(playerBufferState.userPauseIntent && playerBufferState.userPausedHadExplicitInteraction);'));
-            assert.ok(tick.includes('const heldHidden = isDocumentHidden() && !viewerPaused;'), 'the real visibility; a viewer\'s own pause is not held');
+            // 715.4.4: the hold needs a player that was alive as the tab was hidden and whose <video> is still in the page.
+            // Without that, leaving the stream and switching tabs within 15s left the recording playing in the background.
+            assert.ok(constants.includes('const VodStandInHoldFreshMs = 6000;'));
+            assert.strictEqual(t.armVodStandInHold(false, false, true, 2000), true, 'hidden 2s after the last poll: held');
+            assert.strictEqual(t.armVodStandInHold(false, false, true, 6001), false, 'hidden after 6s without a poll (the stream was left): the old 15s rule');
+            assert.strictEqual(t.armVodStandInHold(true, true, true, 7200000), true, 'once held, hours of silence do not end it');
+            assert.strictEqual(t.armVodStandInHold(false, true, true, 7000), false, 'not armed later by silence alone');
+            assert.strictEqual(t.armVodStandInHold(false, true, true, 900), true, 'a poll while hidden arms it: the player is alive after all');
+            assert.strictEqual(t.armVodStandInHold(true, true, false, 0), false, 'never in a visible tab');
+            assert.strictEqual(t.armVodStandInHold(true, false, true, 9000), false, 'shown for 9s without word, hidden again: armed anew, and not by then');
+            assert.strictEqual(t.armVodStandInHold(true, false, true, 2000), true, 'shown for 2s and hidden again: still held');
+            assert.ok(tick.includes('const hiddenNow = isDocumentHidden();'), 'the real visibility');
+            assert.ok(tick.includes('s.holdArmed = armVodStandInHold(s.holdArmed, s.wasHidden, hiddenNow, vodStandInSilentMs(now, playerBufferState.lastWorkerPollAt, s.heldHiddenAt));'));
+            assert.ok(tick.indexOf('s.wasHidden = hiddenNow;') > tick.indexOf('s.holdArmed = armVodStandInHold('), 'the last tick\'s visibility is read before it is replaced');
+            assert.ok(tick.includes('const heldHidden = s.holdArmed && !!(main && main.isConnected) && !viewerPaused && isVodStandInChannelPage(s.channel, location.pathname, location.search);'), 'the player\'s <video> must still be in the page, on the channel\'s own page; a viewer\'s own pause is not held');
+            assert.strictEqual(t.isVodStandInChannelPage('klean', '/klean', ''), true);
+            assert.strictEqual(t.isVodStandInChannelPage('klean', '/Klean/videos', '?filter=archives'), true, 'a page under the channel, any letter case');
+            assert.strictEqual(t.isVodStandInChannelPage('klean', '/moderator/klean', ''), true);
+            assert.strictEqual(t.isVodStandInChannelPage('klean', '/', '?channel=klean&parent=twitch.tv'), true, 'the player page');
+            assert.strictEqual(t.isVodStandInChannelPage('klean', '/', '?parent=x&channel=KLEAN#t'), true);
+            assert.strictEqual(t.isVodStandInChannelPage('klean', '/directory', ''), false, 'elsewhere on Twitch, where the stream may only be in the mini player');
+            assert.strictEqual(t.isVodStandInChannelPage('klean', '/kleanup', ''), false, 'another channel whose name starts the same');
+            assert.strictEqual(t.isVodStandInChannelPage('klean', '/other', '?channel=kleanup'), false);
+            assert.strictEqual(t.isVodStandInChannelPage('', '/', ''), false);
+            assert.ok(tick.indexOf('const main = getPlayerVideoElement();') > 0 && tick.indexOf('const main = getPlayerVideoElement();') < tick.indexOf('const heldHidden = '));
             assert.ok(tick.includes('const workerSilent = vodStandInSilentMs(now, playerBufferState.lastWorkerPollAt, s.heldHiddenAt) > 15000;'));
             assert.ok(tick.includes('breakOverForMs: s.breakOverAt ? now - Math.max(s.breakOverAt, s.cover.visible ? s.heldHiddenAt : 0) : -1 });'), 'the 20s after a break run from the tab\'s return as well, but only for a stand-in that is on screen');
             const held = tick.indexOf('if (heldHidden) { s.heldHiddenAt = now; }');
             assert.ok(held > 0 && held < tick.indexOf('const workerSilent = ') && held < tick.indexOf('s.cover = decideVodStandInCover('), 'set before the two rules that read it');
             assert.ok(tick.includes('s.hiddenHoldLogged = true;') && tick.includes('keeping the recording on until the tab is shown again'), 'said once in the log');
-            assert.ok(extractFunction(file, 'startVodStandIn').includes('heldHiddenAt: 0, hiddenHoldLogged: false'));
+            assert.ok(extractFunction(file, 'startVodStandIn').includes('heldHiddenAt: 0, hiddenHoldLogged: false, holdArmed: false, wasHidden: false, hiddenHoldSince: 0'));
+            // The closing line says how long that went on: the once-only line above has left the field log by then.
+            assert.ok(tick.includes('s.hiddenHoldSince = playerBufferState.lastWorkerPollAt;'));
+            assert.ok(extractFunction(file, 'stopVodStandIn').includes("(s.hiddenHoldSince ? ', kept on for ' + Math.round((Date.now() - s.hiddenHoldSince) / 1000) + 's after the player\\'s last playlist fetch in a background tab' : '')"));
             // The decision with those inputs: a break that ended an hour ago in a hidden tab is not done while held.
             const shown = { activeSince: 0, idleSince: 1000, visible: true, audible: true, done: false };
             const hour = 3600000, breakOverAt = 200000;

@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 817;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 818;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -6017,6 +6017,7 @@ twitch-videoad.js text/javascript
     const VodStandInKeepAfterBreakMs = 20000;// after the break, wait this long for main's frames before uncovering anyway
     const VodStandInRetryAfterFailMs = 30000;
     const VodStandInNoVodRetryMs = 600000;// a channel with no recording is asked again after 10 minutes
+    const VodStandInHoldFreshMs = 6000;// a background tab keeps the stand-in only if the player was heard from this recently when the tab was hidden
     const VodStandInDropUnneededMs = 10000;// the player has had a stream without the ad for this long: stop fetching the recording
     // The element's own pauses go through the browser's pause(), taken here before the pause-source hook below wraps it,
     // so that hook's record of who last called pause() stays about the player.
@@ -6530,7 +6531,8 @@ twitch-videoad.js text/javascript
         try { if (s.host) { s.host.remove(); } } catch {}
         if (failed) { vodStandInState.lastFailAt = Date.now(); }
         vodStandInLog((failed ? 'gave up — ' : 'ended — ') + reason + ' (shown ' + (shownFor / 1000).toFixed(1) + 's, ' + s.appended + ' segment(s), ' + (s.bytes / 1048576).toFixed(1) + ' MB, ' + s.stalls + ' stall(s)'
-            + (s.firstShownAt ? ', first shown ' + ((s.firstShownAt - s.startedAt) / 1000).toFixed(1) + 's after it was needed' : ', never shown') + (s.tsSegments ? ', MPEG-TS repackaged in at most ' + Math.round(s.tsMaxMs) + 'ms a segment' : '') + ')');
+            + (s.firstShownAt ? ', first shown ' + ((s.firstShownAt - s.startedAt) / 1000).toFixed(1) + 's after it was needed' : ', never shown') + (s.tsSegments ? ', MPEG-TS repackaged in at most ' + Math.round(s.tsMaxMs) + 'ms a segment' : '')
+            + (s.hiddenHoldSince ? ', kept on for ' + Math.round((Date.now() - s.hiddenHoldSince) / 1000) + 's after the player\'s last playlist fetch in a background tab' : '') + ')');
     }
     function startVodStandIn(channelName) {
         if (vodStandInState.session || !channelName) { return; }
@@ -6543,7 +6545,7 @@ twitch-videoad.js text/javascript
             mediaUrl: '', base: '', variant: null, streamStartMs: 0, mediaToStream: NaN, jumpToEnd: false, noteBehind: -1, lastSeq: -1, lastInit: '', appended: 0, bytes: 0, stalls: 0, lastAppendAt: 0, started: false, ready: false,
             cover: { activeSince: 0, idleSince: 0, visible: false, audible: false, done: false }, mainEl: null, mainFrames: -1, mainPlayhead: 0, needed: true, unneededSince: 0, breakOverAt: 0,
             shownMs: 0, shownSince: 0, firstShownAt: 0, mutedByPolicy: false, soundLogs: 0, lastSlowLogAt: 0, waitingSince: 0, tickTimer: 0,
-            ts: { seq: 0, initKey: '', offset: 0, nextDts: NaN, nextAudio: NaN, audioKey: '', audioFormat: null }, tsSegments: 0, tsMaxMs: 0, heldHiddenAt: 0, hiddenHoldLogged: false
+            ts: { seq: 0, initKey: '', offset: 0, nextDts: NaN, nextAudio: NaN, audioKey: '', audioFormat: null }, tsSegments: 0, tsMaxMs: 0, heldHiddenAt: 0, hiddenHoldLogged: false, holdArmed: false, wasHidden: false, hiddenHoldSince: 0
         };
         vodStandInState.sessions++;
         s.tickTimer = setInterval(vodStandInTick, VodStandInTickMs);
@@ -6699,6 +6701,20 @@ twitch-videoad.js text/javascript
     function vodStandInSilentMs(now, lastPollAt, heldAt) {
         return lastPollAt > 0 ? now - Math.max(lastPollAt, heldAt || 0) : 0;
     }
+    // Whether a stand-in in a background tab is kept through the worker's silence. Decided as the tab goes to the
+    // background, by whether the player was heard from shortly before, and again whenever it is heard from while
+    // hidden. silentMs is vodStandInSilentMs(), so a hold that was on moments ago counts as word from the player.
+    function armVodStandInHold(armed, wasHidden, hidden, silentMs) {
+        return !!hidden && ((!!armed && !!wasHidden) || silentMs <= VodStandInHoldFreshMs);
+    }
+    // Whether the page is the channel's own: /<channel>, a page under it, or a player page with ?channel=<channel>.
+    function isVodStandInChannelPage(channel, pathname, search) {
+        const want = String(channel || '').toLowerCase();
+        if (!want) { return false; }
+        if (String(pathname || '').toLowerCase().split('/').includes(want)) { return true; }
+        const m = /[?&]channel=([^&#]*)/.exec(String(search || ''));
+        return !!m && m[1].toLowerCase() === want;
+    }
     function vodStandInTick() {
         const s = vodStandInState.session;
         if (!s || s.stopped) { return; }
@@ -6710,23 +6726,30 @@ twitch-videoad.js text/javascript
             const v = s.video;
             s.ready = !!(s.started && v && v.readyState >= 3 && !v.paused);
             // No word from the worker for 15s: the stream was left or the player torn down. Not so in a background
-            // tab. There Twitch's player stops fetching its playlist during a blanked break, and after a player
-            // reload it does not start at all, until the tab is shown again. Firefox 161, 2026-12-10, simulated
-            // breaks: the polls stopped about 61s after the tab was hidden in one, and 3s after the end-of-break
-            // reload in another. In the user's Firefox that evening they stopped during a 184s break and the tab
-            // stayed paused for 2h38m, with no stand-in in the part of the log still held (its last 21 minutes).
-            // The break's end cannot be seen from a tab in that state, and the recording is all there is to hear.
-            // So while the tab is hidden the stand-in is kept, whatever the worker says or does not say, unless
-            // the viewer paused the player. Once the tab is back, the player has the usual 15s to send word and
-            // 20s after the break to show frames, both counted from then. The 20s are held back only while the
-            // stand-in is on screen: one that is hidden behind a player with a clean stream when the break ends has
-            // nobody to play for, and would otherwise fetch the recording unseen until the tab is shown.
+            // tab. A player that a blanked break has left paused stops fetching its playlist about a minute after
+            // its tab is hidden (Firefox 161, simulated breaks: 59 to 62s in five runs) and stays so until the tab
+            // is shown. The break's end cannot be seen from a tab in that state, and the recording is all there is
+            // to hear: without it the tab is silent for as long as it stays in the background.
+            // So in a hidden tab the stand-in is kept through the worker's silence, if the player was heard from
+            // within VodStandInHoldFreshMs of the tab going to the background (or since), its <video> is still in
+            // the page, the page is still the channel's own, and the viewer has not paused it. A viewer who leaves
+            // the stream and then switches tabs gets the old rule, and the recording stops 15s after the last poll:
+            // it must not play on from a background tab for a stream that was left. On other pages Twitch may keep
+            // the stream in its mini player; once the polls stop that cannot be told from a stream that was left.
+            // Once the tab is back, the player has the usual 15s to send word and 20s after the break to show
+            // frames, both counted from then. The 20s are held back only while the stand-in is on screen: one that
+            // is hidden behind a player with a clean stream when the break ends has nobody to play for, and would
+            // otherwise fetch the recording unseen until the tab is shown.
             const viewerPaused = !!(playerBufferState.userPauseIntent && playerBufferState.userPausedHadExplicitInteraction);
-            const heldHidden = isDocumentHidden() && !viewerPaused;
+            const hiddenNow = isDocumentHidden();
+            s.holdArmed = armVodStandInHold(s.holdArmed, s.wasHidden, hiddenNow, vodStandInSilentMs(now, playerBufferState.lastWorkerPollAt, s.heldHiddenAt));
+            s.wasHidden = hiddenNow;
+            const heldHidden = s.holdArmed && !!(main && main.isConnected) && !viewerPaused && isVodStandInChannelPage(s.channel, location.pathname, location.search);
             if (heldHidden) { s.heldHiddenAt = now; }
             const workerSilent = vodStandInSilentMs(now, playerBufferState.lastWorkerPollAt, s.heldHiddenAt) > 15000;
             if (heldHidden && !s.hiddenHoldLogged && vodStandInSilentMs(now, playerBufferState.lastWorkerPollAt, 0) > 15000) {
                 s.hiddenHoldLogged = true;
+                s.hiddenHoldSince = playerBufferState.lastWorkerPollAt;
                 vodStandInLog('the tab is in the background and the player has stopped fetching its playlist, so the break\'s end cannot be seen: keeping the recording on until the tab is shown again');
             }
             const wasVisible = s.cover.visible;
