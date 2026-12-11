@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft-testing)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      715.4.2
+// @version      715.4.3
 // @description  Multiple solutions for blocking Twitch ads (vaft testing variant)
 // @updateURL    https://github.com/aurainsignia/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
 // @downloadURL  https://github.com/aurainsignia/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
@@ -48,7 +48,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 816;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 817;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -6634,7 +6634,7 @@
             mediaUrl: '', base: '', variant: null, streamStartMs: 0, mediaToStream: NaN, jumpToEnd: false, noteBehind: -1, lastSeq: -1, lastInit: '', appended: 0, bytes: 0, stalls: 0, lastAppendAt: 0, started: false, ready: false,
             cover: { activeSince: 0, idleSince: 0, visible: false, audible: false, done: false }, mainEl: null, mainFrames: -1, mainPlayhead: 0, needed: true, unneededSince: 0, breakOverAt: 0,
             shownMs: 0, shownSince: 0, firstShownAt: 0, mutedByPolicy: false, soundLogs: 0, lastSlowLogAt: 0, waitingSince: 0, tickTimer: 0,
-            ts: { seq: 0, initKey: '', offset: 0, nextDts: NaN, nextAudio: NaN, audioKey: '', audioFormat: null }, tsSegments: 0, tsMaxMs: 0
+            ts: { seq: 0, initKey: '', offset: 0, nextDts: NaN, nextAudio: NaN, audioKey: '', audioFormat: null }, tsSegments: 0, tsMaxMs: 0, heldHiddenAt: 0, hiddenHoldLogged: false
         };
         vodStandInState.sessions++;
         s.tickTimer = setInterval(vodStandInTick, VodStandInTickMs);
@@ -6786,6 +6786,10 @@
         if (!main) { return 'there is no player element to take the volume from'; }
         return 'the player is muted';
     }
+    // How long the worker has said nothing, not counting the time the stand-in was held in a background tab.
+    function vodStandInSilentMs(now, lastPollAt, heldAt) {
+        return lastPollAt > 0 ? now - Math.max(lastPollAt, heldAt || 0) : 0;
+    }
     function vodStandInTick() {
         const s = vodStandInState.session;
         if (!s || s.stopped) { return; }
@@ -6796,10 +6800,28 @@
             if (signs.framesMoved && main.videoHeight >= 160) { vodStandInState.lastHeight = main.videoHeight; }
             const v = s.video;
             s.ready = !!(s.started && v && v.readyState >= 3 && !v.paused);
-            // No word from the worker for 15s: the stream was left or the player torn down.
-            const workerSilent = playerBufferState.lastWorkerPollAt > 0 && now - playerBufferState.lastWorkerPollAt > 15000;
+            // No word from the worker for 15s: the stream was left or the player torn down. Not so in a background
+            // tab. There Twitch's player stops fetching its playlist during a blanked break, and after a player
+            // reload it does not start at all, until the tab is shown again. Firefox 161, 2026-12-10, simulated
+            // breaks: the polls stopped about 61s after the tab was hidden in one, and 3s after the end-of-break
+            // reload in another. In the user's Firefox that evening they stopped during a 184s break and the tab
+            // stayed paused for 2h38m, with no stand-in in the part of the log still held (its last 21 minutes).
+            // The break's end cannot be seen from a tab in that state, and the recording is all there is to hear.
+            // So while the tab is hidden the stand-in is kept, whatever the worker says or does not say, unless
+            // the viewer paused the player. Once the tab is back, the player has the usual 15s to send word and
+            // 20s after the break to show frames, both counted from then. The 20s are held back only while the
+            // stand-in is on screen: one that is hidden behind a player with a clean stream when the break ends has
+            // nobody to play for, and would otherwise fetch the recording unseen until the tab is shown.
+            const viewerPaused = !!(playerBufferState.userPauseIntent && playerBufferState.userPausedHadExplicitInteraction);
+            const heldHidden = isDocumentHidden() && !viewerPaused;
+            if (heldHidden) { s.heldHiddenAt = now; }
+            const workerSilent = vodStandInSilentMs(now, playerBufferState.lastWorkerPollAt, s.heldHiddenAt) > 15000;
+            if (heldHidden && !s.hiddenHoldLogged && vodStandInSilentMs(now, playerBufferState.lastWorkerPollAt, 0) > 15000) {
+                s.hiddenHoldLogged = true;
+                vodStandInLog('the tab is in the background and the player has stopped fetching its playlist, so the break\'s end cannot be seen: keeping the recording on until the tab is shown again');
+            }
             const wasVisible = s.cover.visible;
-            s.cover = decideVodStandInCover(s.cover, { now: now, mainAdvanced: signs.advanced, ready: s.ready, needed: s.needed, breakOverForMs: s.breakOverAt ? now - s.breakOverAt : -1 });
+            s.cover = decideVodStandInCover(s.cover, { now: now, mainAdvanced: signs.advanced, ready: s.ready, needed: s.needed, breakOverForMs: s.breakOverAt ? now - Math.max(s.breakOverAt, s.cover.visible ? s.heldHiddenAt : 0) : -1 });
             if (s.cover.done || workerSilent) {
                 stopVodStandIn(workerSilent ? 'the stream\'s playlists stopped arriving' : (s.cover.activeSince ? 'the player is playing again' : 'the break is over'), false);
                 return;

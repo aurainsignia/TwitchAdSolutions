@@ -11292,6 +11292,51 @@ function forkVodStandInMpegTs() {
     }
 }
 
+// VOD stand-in in a background tab (fork build, 715.4.3). In a background tab Twitch's player stops fetching
+// its playlist during a blanked break, and does not start after a player reload, until the tab is shown again.
+// The stand-in used to remove itself 15s after the last poll, which left the tab silent: 2h38m in the user's
+// Firefox on 2026-12-10, where the player sat paused through a 184s break until the tab was shown.
+function forkVodStandInBackground() {
+    console.log('\n--- fork: VOD stand-in, background tab ---');
+    for (const file of FORK_FILES) {
+        const src = read(file);
+        const constants = src.slice(src.indexOf('    const VodStandInStartBackSeconds ='), src.indexOf('    function parseVodMasterPlaylist('));
+        check(file + ': in a background tab the stand-in outlives the worker\'s silence and the break\'s end; both clocks start when the tab is back', () => {
+            const t = load([extractFunction(file, 'vodStandInSilentMs'), extractFunction(file, 'decideVodStandInCover')], ['vodStandInSilentMs', 'decideVodStandInCover'], constants);
+            assert.strictEqual(t.vodStandInSilentMs(100000, 0, 0), 0, 'no poll yet is not silence');
+            assert.strictEqual(t.vodStandInSilentMs(100000, 80000, 0), 20000);
+            assert.strictEqual(t.vodStandInSilentMs(100000, 80000, undefined), 20000);
+            assert.strictEqual(t.vodStandInSilentMs(100000, 80000, 100000), 0, 'held on this tick: no silence counted');
+            assert.strictEqual(t.vodStandInSilentMs(110000, 80000, 100000), 10000, 'in view again for 10s: 10s of silence, not 30');
+            assert.strictEqual(t.vodStandInSilentMs(110000, 105000, 100000), 5000, 'a poll since then counts from the poll');
+            const tick = extractFunction(file, 'vodStandInTick');
+            assert.ok(tick.includes('const viewerPaused = !!(playerBufferState.userPauseIntent && playerBufferState.userPausedHadExplicitInteraction);'));
+            assert.ok(tick.includes('const heldHidden = isDocumentHidden() && !viewerPaused;'), 'the real visibility; a viewer\'s own pause is not held');
+            assert.ok(tick.includes('const workerSilent = vodStandInSilentMs(now, playerBufferState.lastWorkerPollAt, s.heldHiddenAt) > 15000;'));
+            assert.ok(tick.includes('breakOverForMs: s.breakOverAt ? now - Math.max(s.breakOverAt, s.cover.visible ? s.heldHiddenAt : 0) : -1 });'), 'the 20s after a break run from the tab\'s return as well, but only for a stand-in that is on screen');
+            const held = tick.indexOf('if (heldHidden) { s.heldHiddenAt = now; }');
+            assert.ok(held > 0 && held < tick.indexOf('const workerSilent = ') && held < tick.indexOf('s.cover = decideVodStandInCover('), 'set before the two rules that read it');
+            assert.ok(tick.includes('s.hiddenHoldLogged = true;') && tick.includes('keeping the recording on until the tab is shown again'), 'said once in the log');
+            assert.ok(extractFunction(file, 'startVodStandIn').includes('heldHiddenAt: 0, hiddenHoldLogged: false'));
+            // The decision with those inputs: a break that ended an hour ago in a hidden tab is not done while held.
+            const shown = { activeSince: 0, idleSince: 1000, visible: true, audible: true, done: false };
+            const hour = 3600000, breakOverAt = 200000;
+            let c = t.decideVodStandInCover(shown, { now: hour, mainAdvanced: false, ready: true, needed: true, breakOverForMs: hour - Math.max(breakOverAt, hour) });
+            assert.deepStrictEqual([c.done, c.visible, c.audible], [false, true, true], 'held: still shown and heard');
+            c = t.decideVodStandInCover(c, { now: hour + 19000, mainAdvanced: false, ready: true, needed: true, breakOverForMs: hour + 19000 - Math.max(breakOverAt, hour) });
+            assert.strictEqual(c.done, false, 'back in view for 19s, no frames from the player yet');
+            assert.strictEqual(t.decideVodStandInCover(c, { now: hour + 21000, mainAdvanced: false, ready: true, needed: true, breakOverForMs: hour + 21000 - Math.max(breakOverAt, hour) }).done, true, 'after 20s in view it is uncovered anyway');
+            let back = t.decideVodStandInCover(c, { now: hour + 19500, mainAdvanced: true, ready: true, needed: true, breakOverForMs: 5000 });
+            back = t.decideVodStandInCover(back, { now: hour + 20600, mainAdvanced: true, ready: true, needed: true, breakOverForMs: 6100 });
+            assert.strictEqual(back.done, true, 'or as soon as the player has shown life for a second');
+            assert.strictEqual(t.decideVodStandInCover(shown, { now: 230000, mainAdvanced: false, ready: true, needed: true, breakOverForMs: 230000 - Math.max(breakOverAt, 0) }).done, true, 'a tab that was never hidden keeps the plain 20s');
+            // Off screen when the break ended (the player had a clean stream): not held, or it would fetch unseen until the tab is shown.
+            const offScreen = { activeSince: 0, idleSince: 1000, visible: false, audible: false, done: false };
+            assert.strictEqual(t.decideVodStandInCover(offScreen, { now: hour, mainAdvanced: false, ready: true, needed: false, breakOverForMs: hour - Math.max(breakOverAt, offScreen.visible ? hour : 0) }).done, true, 'one that is off screen when the break ends is not held');
+        });
+    }
+}
+
 // VOD stand-in (fork build, 715.4.0). While every backup stream carries the ad, the broadcast's own
 // recording is played in a separate <video> over the player. Measured 2026-12-10 on klean: a 186s
 // commercial about every 18 minutes on every live session and all 53 playerType/platform pairs tried,
@@ -11863,6 +11908,7 @@ asyncChecks.then(() => {
     forkFieldLog();
     forkVodStandIn();
     forkVodStandInMpegTs();
+    forkVodStandInBackground();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
     process.exit(failed > 0 ? 1 : 0);
 });

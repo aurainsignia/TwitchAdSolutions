@@ -1,5 +1,20 @@
 ## Unreleased
 
+### Fork (aurainsignia): vaft-testing 715.4.3
+- **Fixed: a break that runs on while the Twitch tab is in the background no longer ends in silence.** The VOD stand-in now stays on in a background tab until the tab is shown again and the player plays. Before, it removed itself 15s after the player's last playlist poll.
+  - **Found in the user's field log, not reported:** Firefox, 715.4.0, 2026-12-10. A 184s break began at 20:17:09 and the tab went to the background 27s in. The player then sat `PAUSED … ps=Buffering` at one playhead until the tab was shown at 22:55:52, 2h38m later, and played half a second after that. The worker counted 35 blanked polls in all and logged the break as 9527.3s long. The part of the log still held (from 22:34) has no `[S]` line, so no stand-in was running then.
+  - **What is seen:** a player that a blanked break has left paused stops fetching its playlist about a minute after its tab goes to the background, and starts again when the tab is shown. vaft learns of a break's end from those polls. Why the player stops is not established. Firefox 161, headless, another tab in front:
+    - simulated breaks: the last poll came 59 to 62s after the tab was hidden in five runs, and 44s after it in a sixth, 3s after vaft had reloaded the player. Before this build the stand-in ended 15s later with `the stream's playlists stopped arriving`, and the tab was silent until it was brought back;
+    - real 62s and 57s prerolls on lucypyre and twitchrivals, the tab hidden for the last 51s and 47s of them: the player kept fetching, the break's end was seen, and the player started by itself in the background.
+  - **Now:** while the tab is hidden the stand-in ignores the worker's silence, and one that is on screen also ignores the 20s limit after a break's end. A viewer's own pause still ends it. Back in view, the player has 15s to send word and 20s after the break to show frames. The log says once: `VOD stand-in: the tab is in the background and the player has stopped fetching its playlist, so the break's end cannot be seen: keeping the recording on until the tab is shown again`.
+  - **Measured, same setup:**
+    - simulated 60s break on klean (fMP4, 1080p60), the tab in the background from 5s before it until 35s after it: shown 92.6s without a gap, new frames in every sampled second, sound in 90 of 91 unmuted seconds. Removed 6.5s after the tab was brought back, when the player played.
+    - the two real prerolls above, the tab kept hidden for 90s after the break: shown 57.5s and 52.4s, removed 0.3s and 0.1s after the break ended, the player playing on in the background. The new rule was not needed and did not get in the way.
+    - on the build before the on-screen condition was added: the same simulated break on lucypyre (MPEG-TS, 360p30), shown 91.3s, sound in 89 of 89, removed 5.9s after the tab was brought back; and lucypyre with the tab visible throughout, removed 0.3s after the break ended, as before.
+  - **What it does not change:** the player itself still stops in a background tab. Until the tab is shown you hear the recording: about 25s behind, with the recording's sound (see 715.4.1). The live stream is back 4 to 7s after the tab is shown.
+  - **Not run:** a real break that lasts more than a minute after the tab is hidden, which is the user's case, and hours in the background.
+- `ourTwitchAdSolutionsVersion` 817.
+
 ### Fork (aurainsignia): vaft-testing 715.4.2
 - **Fixed: the VOD stand-in now works on channels whose recording is MPEG-TS, which is most of them.** There it gave up on its first segment with `VOD stand-in: gave up — media error 4 (Failed to open media)` and the break stayed black. Each segment is now repackaged as an fMP4 fragment in the page before it reaches the `MediaSource`.
   - **Report:** the user's Firefox, 715.4.0 then 715.4.1, 2026-12-11 13:50-13:52. Prerolls on twitchrivals and lucypyre gave four `gave up — media error 4` lines, each with `0 segment(s)`. lucypyre's 64.4s break was black until a `site` backup without the ad came 46.7s in.
@@ -20,7 +35,7 @@
     - simulated break, twitchrivals, 720p60: shown 48s, sound in 38 of 39;
     - simulated break, klean (fMP4, the path left as it was), 1080p60: shown 46.1s, sound in 45 of 45.
   - **Cost:** 5 to 19 ms on the page's main thread for each 10s segment (4.1 to 7.4 MB). The closing line reports the largest: `MPEG-TS repackaged in at most 19ms a segment`.
-  - **Not run:** this build in the user's own browser, Chrome, and a real break ending in a background tab. A recording whose clock jumps (segments skipped after falling behind, a 33-bit wrap after 26.5h, a broadcast that reconnected) is covered by a unit test only: its segment is placed right after the last one.
+  - **Not run:** this build in the user's own browser, Chrome, and a real break ending in a background tab (see 715.4.3). A recording whose clock jumps (segments skipped after falling behind, a 33-bit wrap after 26.5h, a broadcast that reconnected) is covered by a unit test only: its segment is placed right after the last one.
 - **New field-log detail:** an `[S]` sample ends with `ranges=N` when the stand-in's buffer has a hole. None was seen in any run above.
 - `ourTwitchAdSolutionsVersion` 816.
 
