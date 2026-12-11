@@ -11097,6 +11097,201 @@ function forkSevenTvKeeper() {
     });
 }
 
+// VOD stand-in, MPEG-TS recordings (fork build, 715.4.2). Most channels' recordings are MPEG-TS, which no
+// browser plays from a MediaSource: 715.4.0 and 715.4.1 gave up on them with "media error 4" (lucypyre and
+// twitchrivals in the user's Firefox, 2026-12-11) and the break stayed black. Each segment is now repackaged
+// as one fMP4 fragment. Against real segments, outside this suite: 4 consecutive segments of 3 renditions on
+// 2 channels gave the same frames, the same timestamps and, by ffmpeg, the same decoded picture and sound.
+// The stream below is synthetic, and cut the way those were: a PES packet that begins inside a frame.
+function forkVodStandInMpegTs() {
+    console.log('\n--- fork: VOD stand-in, MPEG-TS recordings ---');
+    const stamp = (marker, t) => [marker | ((Math.floor(t / 1073741824) & 7) << 1) | 1, Math.floor(t / 4194304) & 255, ((Math.floor(t / 32768) & 127) << 1) | 1, Math.floor(t / 128) & 255, ((t % 128) << 1) | 1];
+    const pes = (streamId, pts, dts, payload, aligned) => {
+        const both = dts !== pts;
+        return [0, 0, 1, streamId, 0, 0, 0x80 | (aligned ? 4 : 0), both ? 0xc0 : 0x80, both ? 10 : 5].concat(stamp(both ? 0x30 : 0x20, pts), both ? stamp(0x10, dts) : [], payload);
+    };
+    // One PES packet as TS packets: 184 payload bytes each, the last one filled up through its adaptation field.
+    const packets = (pid, data, counter) => {
+        const out = [];
+        for (let i = 0; i < data.length;) {
+            const header = [0x47, (i === 0 ? 0x40 : 0) | (pid >> 8), pid & 255];
+            const left = data.length - i;
+            if (left >= 184) { out.push(...header, 0x10 | (counter.n++ & 15), ...data.slice(i, i + 184)); i += 184; continue; }
+            const fill = 183 - left;
+            out.push(...header, 0x30 | (counter.n++ & 15), fill, ...(fill > 0 ? [0].concat(new Array(fill - 1).fill(0xff)) : []), ...data.slice(i));
+            i = data.length;
+        }
+        return out;
+    };
+    const table = (pid, section) => { const p = [0x47, 0x40 | (pid >> 8), pid & 255, 0x10, 0].concat(section); return p.concat(new Array(188 - p.length).fill(0xff)); };
+    const pat = table(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe0 | 0x10, 0, 1, 2, 3, 4]);
+    const pmt = (streams) => table(0x1000, [2, 0xb0, 9 + 5 * streams.length + 4, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0].concat(...streams.map((s) => [s[0], 0xe0 | (s[1] >> 8), s[1] & 255, 0xf0, 0]), [1, 2, 3, 4]));
+    const sps = [0x67, 0x4d, 0x40, 0x20, 0xaa, 0xbb], pps = [0x68, 0xee, 0x3c, 0x80];
+    const delimiter = [0, 0, 0, 1, 9, 0xf0];
+    const body = (n, size) => Array.from({ length: size }, (_, i) => ((i * 7 + n * 13) % 200) + 3);// never 0, 1 or 2: no start code inside
+    const adts = (payload) => { const len = payload.length + 7; return [0xff, 0xf1, 0x4c, 0x80 | (len >> 11), (len >> 3) & 255, ((len & 7) << 5) | 0x1f, 0xfc].concat(payload); };// AAC-LC, 48 kHz, stereo
+    // A segment of four frames from `base` (90 kHz): a keyframe with its parameter sets, two frames, and one of two slices.
+    // The second PES packet stops 5 bytes short of its frame's end, and the third begins with those 5 bytes.
+    const segment = (base, audioPts, opts) => {
+        const o = opts || {};
+        const nals = [
+            [(o.sps || sps), pps, [o.noKey ? 0x41 : 0x65, 0x88].concat(body(0, 300))],
+            [[0x41, 0x9a].concat(body(1, 250))],
+            [[0x41, 0x9b].concat(body(2, 90))],
+            [[0x41, 0x9c].concat(body(3, 200)), [0x41, 0x30].concat(body(4, 120))]
+        ];
+        const frames = nals.map((list, k) => delimiter.concat(...list.map((nal, j) => (k === 0 && j < 2 ? [0, 0, 0, 1] : [0, 0, 1]).concat(nal))));
+        const dts = [base, base + 1440, base + 2970, base + 4500], pts = [base + 3000, base + 7440, base + 2970, base + 6000];
+        const sound = [body(5, 40), body(6, 55), body(7, 61), body(8, 33)];
+        const a = sound.map(adts);
+        const counter = { n: 0 }, audioCounter = { n: 0 };
+        let ts = pat.concat(pmt(o.streams || [[0x0f, 0x100], [0x1b, 0x101], [0x15, 0x102]]));
+        if (o.twoFramesInOnePacket) {
+            ts = ts.concat(packets(0x101, pes(0xe0, pts[0], dts[0], frames[0].concat(frames[1]), true), counter), packets(0x101, pes(0xe0, pts[2], dts[2], frames[2], true), counter));
+        } else {
+            ts = ts.concat(packets(0x101, pes(0xe0, pts[0], dts[0], frames[0], true), counter));
+            if (!o.noSound) { ts = ts.concat(packets(0x100, pes(0xc0, audioPts, audioPts, a[0].concat(a[1], a[2].slice(0, 4)), true), audioCounter)); }
+            ts = ts.concat(packets(0x101, pes(0xe0, pts[1], dts[1], frames[1].slice(0, frames[1].length - 5), true), counter));
+            ts = ts.concat(packets(0x101, pes(0xe0, pts[2], dts[2], frames[1].slice(frames[1].length - 5).concat(frames[2]), false), counter));
+            if (!o.noSound) { ts = ts.concat(packets(0x100, pes(0xc0, audioPts + 5760, audioPts + 5760, a[2].slice(4).concat(a[3]), true), audioCounter)); }
+            ts = ts.concat(packets(0x101, pes(0xe0, pts[3], dts[3], frames[3], true), counter));
+        }
+        return { bytes: new Uint8Array(ts), nals: nals, frames: frames, dts: dts, pts: pts, sound: sound };
+    };
+    const boxes = (b, from, to) => {
+        const view = new DataView(b.buffer, b.byteOffset, b.byteLength), list = [];
+        for (let at = from; at + 8 <= to;) {
+            const size = view.getUint32(at);
+            list.push({ type: String.fromCharCode(b[at + 4], b[at + 5], b[at + 6], b[at + 7]), at: at, size: size, view: view, end: at + size });
+            if (size < 8) { break; }
+            at += size;
+        }
+        return list;
+    };
+    const inside = (b, box) => boxes(b, box.at + 8, box.end);
+    const find = (b, pattern, from) => { for (let i = from || 0; i + pattern.length <= b.length; i++) { let k = 0; while (k < pattern.length && b[i + k] === pattern[k]) { k++; } if (k === pattern.length) { return i; } } return -1; };
+    const newState = () => ({ seq: 0, initKey: '', offset: 0, nextDts: NaN, nextAudio: NaN, audioKey: '', audioFormat: null });
+    const names = ['readVodTsTimestamp', 'demuxVodTs', 'scanVodAnnexB', 'buildVodTsVideoSamples', 'scanVodAdts', 'vodMp4Words', 'vodMp4Box', 'buildVodTsInit', 'transmuxVodTsSegment'];
+    for (const file of FORK_FILES) {
+        const src = read(file);
+        const rates = src.slice(src.indexOf('    const VodTsAacRates = '), src.indexOf('\n', src.indexOf('    const VodTsAacRates = ')));
+        const t = load(names.map((n) => extractFunction(file, n)), names, rates);
+        const base = 5000000000;// past 2^32: the timestamps are 33 bits wide
+        const audioPts = base + 3300;
+        check(file + ': an MPEG-TS segment is taken apart by stream, and a frame is found where it starts, not where a PES packet starts', () => {
+            const seg = segment(base, audioPts);
+            const d = t.demuxVodTs(seg.bytes);
+            assert.deepStrictEqual([d.video.type, d.video.pid, d.audio.type, d.audio.pid], [0x1b, 0x101, 0x0f, 0x100], 'the timed-metadata stream (0x15) is neither');
+            assert.deepStrictEqual(Array.from(d.video.buf.subarray(0, d.video.pos)), [].concat(...seg.frames), 'the video stream, byte for byte, across the stuffed packets');
+            assert.deepStrictEqual(d.video.pes.map((p) => [p.pts, p.dts]), seg.pts.map((p, i) => [p, seg.dts[i]]), '33-bit timestamps, decode and presentation');
+            assert.strictEqual(d.video.pes[2].start, seg.frames[0].length + seg.frames[1].length - 5, 'the third packet begins 5 bytes before its frame');
+            assert.strictEqual(d.audio.pes.length, 2);
+            const v = t.buildVodTsVideoSamples(d.video);
+            assert.strictEqual(v.samples.length, 4);
+            const got = v.samples.map((s) => { const list = []; for (let j = s.nalFrom; j < s.nalTo; j += 2) { list.push(Array.from(d.video.buf.subarray(v.nals[j], v.nals[j + 1]))); } return list; });
+            assert.deepStrictEqual(got, seg.nals, 'every frame whole and without its delimiter: the one cut by a packet boundary, and the one of two slices');
+            assert.deepStrictEqual(v.samples.map((s) => [s.pts, s.dts, s.key]), seg.pts.map((p, i) => [p, seg.dts[i], i === 0]), 'a packet\'s timestamps go to the frame that starts in it');
+            assert.deepStrictEqual(v.samples.map((s) => s.size), seg.nals.map((list) => list.reduce((n, nal) => n + 4 + nal.length, 0)));
+            assert.deepStrictEqual([Array.from(v.sps), Array.from(v.pps)], [sps, pps]);
+            const a = t.scanVodAdts(d.audio);
+            assert.deepStrictEqual([a.objectType, a.rateIndex, a.rate, a.channels, a.firstPts], [2, 3, 48000, 2, audioPts]);
+            const heard = []; for (let i = 0; i < a.frames.length; i += 2) { heard.push(Array.from(d.audio.buf.subarray(a.frames[i], a.frames[i] + a.frames[i + 1]))); }
+            assert.deepStrictEqual(heard, seg.sound, 'four AAC frames without their headers, one of them split between two packets');
+            const none = [];
+            t.scanVodAnnexB(new Uint8Array([5, 6, 0, 0, 1, 0x41, 7, 0, 0, 0, 1, 0x65, 8, 9, 0, 0]), 0, 16, none);
+            assert.deepStrictEqual(none, [5, 7, 11, 14], 'three- and four-byte start codes; zero bytes before a start code or at the end belong to no NAL unit');
+        });
+        check(file + ': it comes out as an fMP4 init segment and one fragment per segment, the samples and their timestamps unchanged', () => {
+            const seg = segment(base, audioPts);
+            const state = newState();
+            const made = t.transmuxVodTsSegment(state, seg.bytes, 1280, 720);
+            assert.deepStrictEqual([made.frames, made.audioFrames, made.reanchored], [4, 4, false]);
+            const init = made.init, media = made.media;
+            const top = boxes(init, 0, init.length);
+            assert.deepStrictEqual(top.map((x) => x.type), ['ftyp', 'moov']);
+            assert.strictEqual(top[1].end, init.length);
+            const moov = inside(init, top[1]);
+            assert.deepStrictEqual(moov.map((x) => x.type), ['mvhd', 'trak', 'trak', 'mvex']);
+            assert.strictEqual(moov[0].size, 108);
+            const traks = [moov[1], moov[2]].map((trak) => { const tk = inside(init, trak); const mdia = inside(init, tk[1]); return { tkhd: tk[0], mdhd: mdia[0], hdlr: mdia[1], view: tk[0].view }; });
+            assert.deepStrictEqual(traks.map((k) => [k.tkhd.size, k.view.getUint32(k.tkhd.at + 20), k.view.getUint32(k.mdhd.at + 20), String.fromCharCode(...init.subarray(k.hdlr.at + 16, k.hdlr.at + 20))]),
+                [[92, 1, 90000, 'vide'], [92, 2, 48000, 'soun']], 'track 1 video on the 90 kHz clock, track 2 sound on its sample rate');
+            assert.deepStrictEqual([traks[0].view.getUint32(traks[0].tkhd.at + 84) / 65536, traks[0].view.getUint32(traks[0].tkhd.at + 88) / 65536], [1280, 720]);
+            const avcC = find(init, [0x61, 0x76, 0x63, 0x43]);
+            assert.deepStrictEqual(Array.from(init.subarray(avcC + 4, avcC + 4 + 11 + sps.length + pps.length)), [1, 0x4d, 0x40, 0x20, 0xff, 0xe1, 0, sps.length].concat(sps, [1, 0, pps.length], pps), 'the parameter sets, 4-byte NAL lengths');
+            assert.ok(find(init, [0x05, 2, 0x11, 0x90, 0x06, 1, 2]) > 0, 'AudioSpecificConfig: AAC-LC, 48 kHz, 2 channels');
+            assert.deepStrictEqual(inside(init, moov[3]).map((x) => x.type), ['trex', 'trex']);
+            // the fragment
+            const parts = boxes(media, 0, media.length);
+            assert.deepStrictEqual(parts.map((x) => x.type), ['moof', 'mdat']);
+            assert.strictEqual(parts[1].end, media.length);
+            const moof = inside(media, parts[0]);
+            assert.deepStrictEqual(moof.map((x) => x.type), ['mfhd', 'traf', 'traf']);
+            const view = parts[0].view;
+            assert.strictEqual(view.getUint32(moof[0].at + 12), 1, 'fragment sequence number');
+            const video = inside(media, moof[1]), audio = inside(media, moof[2]);
+            assert.deepStrictEqual(video.concat(audio).map((x) => x.type), ['tfhd', 'tfdt', 'trun', 'tfhd', 'tfdt', 'trun']);
+            const time = (box) => view.getUint32(box.at + 12) * 4294967296 + view.getUint32(box.at + 16);
+            assert.deepStrictEqual([view.getUint32(video[0].at + 8), view.getUint32(video[0].at + 12), view.getUint32(video[1].at + 8), time(video[1])], [0x020000, 1, 0x01000000, base], 'video: offsets from the moof, 64-bit decode time as in the stream');
+            assert.deepStrictEqual([view.getUint32(video[2].at + 8), view.getUint32(video[2].at + 12), view.getUint32(video[2].at + 16)], [0x01000f01, 4, parts[0].size + 8]);
+            const rows = [0, 1, 2, 3].map((i) => { const at = video[2].at + 20 + 16 * i; return [view.getUint32(at), view.getUint32(at + 4), view.getUint32(at + 8), view.getInt32(at + 12)]; });
+            const sizes = seg.nals.map((list) => list.reduce((n, nal) => n + 4 + nal.length, 0));
+            assert.deepStrictEqual(rows, [[1440, sizes[0], 0x02000000, 3000], [1530, sizes[1], 0x01010000, 6000], [1530, sizes[2], 0x01010000, 0], [1500, sizes[3], 0x01010000, 1500]],
+                'per frame: time to the next one (the last takes the average), size, keyframe or not, presentation minus decode time');
+            assert.deepStrictEqual([view.getUint32(audio[0].at + 8), view.getUint32(audio[0].at + 12), view.getUint32(audio[0].at + 16), view.getUint32(audio[0].at + 20)], [0x020028, 2, 1024, 0x02000000]);
+            const audioBase = Math.round(audioPts * 48000 / 90000);
+            assert.strictEqual(time(audio[1]), audioBase, 'sound: its first timestamp on the 48 kHz clock');
+            const videoBytes = sizes.reduce((n, x) => n + x, 0);
+            assert.deepStrictEqual([view.getUint32(audio[2].at + 8), view.getUint32(audio[2].at + 12), view.getUint32(audio[2].at + 16)], [0x000201, 4, parts[0].size + 8 + videoBytes]);
+            assert.deepStrictEqual([0, 1, 2, 3].map((i) => view.getUint32(audio[2].at + 20 + 4 * i)), seg.sound.map((x) => x.length));
+            const expected = [];
+            for (const list of seg.nals) { for (const nal of list) { expected.push(0, 0, nal.length >> 8, nal.length & 255, ...nal); } }
+            for (const frame of seg.sound) { expected.push(...frame); }
+            assert.deepStrictEqual(Array.from(media.subarray(parts[1].at + 8)), expected, 'mdat: every NAL unit behind its length, then the AAC frames');
+            // the next segment runs on: no new init, the sound snapped onto the sample where the last one ended
+            const next = t.transmuxVodTsSegment(state, segment(base + 6000, audioPts + 7683).bytes, 1280, 720);
+            assert.deepStrictEqual([next.init, next.reanchored], [null, false]);
+            const moof2 = inside(next.media, boxes(next.media, 0, next.media.length)[0]);
+            const view2 = moof2[0].view;
+            const time2 = (box) => view2.getUint32(box.at + 12) * 4294967296 + view2.getUint32(box.at + 16);
+            assert.deepStrictEqual([view2.getUint32(moof2[0].at + 12), time2(inside(next.media, moof2[1])[1]), time2(inside(next.media, moof2[2])[1])], [2, base + 6000, audioBase + 4096]);
+            // a clock that jumps (a 33-bit wrap, a reconnect): the segment is placed right after the last one, sound with it
+            const jumped = t.transmuxVodTsSegment(state, segment(90000, 90000 + 3300).bytes, 1280, 720);
+            assert.deepStrictEqual([jumped.init, jumped.reanchored], [null, true]);
+            const moof3 = inside(jumped.media, boxes(jumped.media, 0, jumped.media.length)[0]);
+            const view3 = moof3[0].view;
+            const time3 = (box) => view3.getUint32(box.at + 12) * 4294967296 + view3.getUint32(box.at + 16);
+            assert.deepStrictEqual([time3(inside(jumped.media, moof3[1])[1]), time3(inside(jumped.media, moof3[2])[1])], [base + 12000, Math.round((base + 12000 + 3300) * 48000 / 90000)]);
+            // new parameter sets: a new init segment
+            const changed = t.transmuxVodTsSegment(state, segment(96000, 99300, { sps: [0x67, 0x64, 0x00, 0x2a, 0xcc] }).bytes, 1920, 1080);
+            assert.ok(changed.init && find(changed.init, [1, 0x64, 0x00, 0x2a, 0xff, 0xe1, 0, 5, 0x67, 0x64, 0x00, 0x2a, 0xcc]) > 0);
+        });
+        check(file + ': a recording it cannot repackage ends the stand-in with the reason, at once', () => {
+            const fails = (bytes, pattern) => assert.throws(() => t.transmuxVodTsSegment(newState(), bytes, 1280, 720), pattern);
+            fails(new Uint8Array(600), /neither fMP4 nor MPEG-TS/);
+            fails(segment(base, audioPts, { streams: [[0x0f, 0x100], [0x24, 0x101]] }).bytes, /video is not H\.264 \(MPEG-TS stream type 0x24\)/);
+            fails(segment(base, audioPts, { streams: [[0x81, 0x100], [0x1b, 0x101]] }).bytes, /sound is not AAC in ADTS \(MPEG-TS stream type 0x81\)/);
+            fails(segment(base, audioPts, { streams: [[0x0f, 0x100]] }).bytes, /lists no video stream/);
+            fails(segment(base, audioPts, { noKey: true }).bytes, /holds no keyframe/);
+            fails(segment(base, audioPts, { noSound: true }).bytes, /first segment carries no AAC sound/);
+            fails(segment(base, audioPts, { twoFramesInOnePacket: true }).bytes, /do not give every frame a timestamp/);
+            const state = newState();
+            t.transmuxVodTsSegment(state, segment(base, audioPts).bytes, 1280, 720);
+            const silent = t.transmuxVodTsSegment(state, segment(base + 6000, 0, { noSound: true }).bytes, 1280, 720);
+            assert.deepStrictEqual([silent.frames, silent.audioFrames, silent.init], [4, 0, null], 'a later segment without sound still gives its picture');
+            const run = extractFunction(file, 'runVodStandIn');
+            assert.ok(run.includes('                    if (!seg.init) {\n'), 'only a playlist without an init segment is repackaged: the fMP4 path is as it was');
+            assert.ok(run.includes('try { made = transmuxVodTsSegment(s.ts, new Uint8Array(bytes), s.variant.width, s.variant.height); } catch (err) { err.vodStandInFatal = true; throw err; }'));
+            assert.ok(run.includes('if (failures >= 4 || (err && err.vodStandInFatal) || /ad markers|has ended|SourceBuffer/.test('), 'no four tries for a segment that cannot be taken apart');
+            const initAt = run.indexOf('if (made.init) { await vodStandInAppend(s, made.init); }');
+            assert.ok(initAt > 0 && initAt < run.indexOf('await vodStandInAppend(s, media);'), 'the init segment goes in before its fragment');
+            assert.ok(extractFunction(file, 'startVodStandIn').includes("ts: { seq: 0, initKey: '', offset: 0, nextDts: NaN, nextAudio: NaN, audioKey: '', audioFormat: null }, tsSegments: 0, tsMaxMs: 0"), 'a fresh timeline for every stand-in');
+            assert.ok(extractFunction(file, 'stopVodStandIn').includes("(s.tsSegments ? ', MPEG-TS repackaged in at most ' + Math.round(s.tsMaxMs) + 'ms a segment' : '')"), 'the closing line says so, with the cost');
+            assert.ok(!blobBody(src).includes('VodTs') && !blobBody(src).includes('vodMp4'), 'page scope only');
+        });
+    }
+}
+
 // VOD stand-in (fork build, 715.4.0). While every backup stream carries the ad, the broadcast's own
 // recording is played in a separate <video> over the player. Measured 2026-12-10 on klean: a 186s
 // commercial about every 18 minutes on every live session and all 53 playerType/platform pairs tried,
@@ -11667,6 +11862,7 @@ asyncChecks.then(() => {
     forkPlayLoopGuard();
     forkFieldLog();
     forkVodStandIn();
+    forkVodStandInMpegTs();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
     process.exit(failed > 0 ? 1 : 0);
 });

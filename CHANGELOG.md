@@ -1,5 +1,29 @@
 ## Unreleased
 
+### Fork (aurainsignia): vaft-testing 715.4.2
+- **Fixed: the VOD stand-in now works on channels whose recording is MPEG-TS, which is most of them.** There it gave up on its first segment with `VOD stand-in: gave up — media error 4 (Failed to open media)` and the break stayed black. Each segment is now repackaged as an fMP4 fragment in the page before it reaches the `MediaSource`.
+  - **Report:** the user's Firefox, 715.4.0 then 715.4.1, 2026-12-11 13:50-13:52. Prerolls on twitchrivals and lucypyre gave four `gave up — media error 4` lines, each with `0 segment(s)`. lucypyre's 64.4s break was black until a `site` backup without the ad came 46.7s in.
+  - **Cause:** 715.4.0 was built and tested on klean alone, whose recording is fMP4 (`init-0.mp4`, `N.mp4`). lucypyre, twitchrivals and officialzoxtv record as MPEG-TS (HLS version 3, `N.ts`, no `EXT-X-MAP`): 3 of the 4 channels probed. Firefox and Chrome take no MPEG-TS in a `MediaSource`.
+  - **No request changes the format.** Five usher parameter sets (wider `supported_codecs`, `transcode_mode=cbr_v1`, `platform` and player version, fMP4 hints) returned the same `.ts` playlists for lucypyre and twitchrivals.
+  - **What it handles:** H.264 video with AAC (ADTS) sound. Samples are copied as they are and timestamps kept. Anything else ends the stand-in at once with the reason, for example `the recording's video is not H.264 (MPEG-TS stream type 0x24)`.
+  - **Offline, against the originals:** 4 consecutive segments each of source 1080p60, 720p60 and 360p30, on lucypyre (44.1 kHz sound) and twitchrivals (48 kHz, B-frames in all three renditions). All 6 sets gave:
+    - the same frame count (2400, or 1200 at 30 fps) and identical decode and presentation timestamps on every frame;
+    - sound timestamps within 0.014 ms of the original;
+    - the same decoded picture and sound, frame by frame (`ffmpeg -f framemd5`), and no decoder warning;
+    - 1 to 8 ms a segment in node.
+  - **A first version failed that check.** It took one PES packet for one frame, and 2389 of 2400 decoded frames differed on lucypyre's 720p60. Twitch cuts packets anywhere (4 of that segment's first 14 began inside a frame), and a packet's timestamps belong to the frame that starts in it. Frames are now found in the stream itself, at their access unit delimiters.
+  - **Firefox 161, headless, signed out, sound measured through a zero-gain analyser.** In every run the stand-in showed new frames in every sampled second, kept one buffered range, never stalled, and its playhead ran at clock speed:
+    - real preroll on a page load, twitchrivals (3 ads, 62.8s), source 1080p60: covering 2.3s after it was needed, shown 57.9s, sound in 56 of 56 unmuted seconds;
+    - real preroll on a page load, lucypyre (3 ads, 62.9s), source 1080p60: covering 2.3s after it was needed, shown 57.6s, sound in 56 of 56;
+    - simulated break, lucypyre, source 1080p60: shown 46.1s, sound in 44 of 44;
+    - simulated break, lucypyre, 720p60: shown 42s, sound in 40 of 40;
+    - simulated break, twitchrivals, 720p60: shown 48s, sound in 38 of 39;
+    - simulated break, klean (fMP4, the path left as it was), 1080p60: shown 46.1s, sound in 45 of 45.
+  - **Cost:** 5 to 19 ms on the page's main thread for each 10s segment (4.1 to 7.4 MB). The closing line reports the largest: `MPEG-TS repackaged in at most 19ms a segment`.
+  - **Not run:** this build in the user's own browser, Chrome, and a real break ending in a background tab. A recording whose clock jumps (segments skipped after falling behind, a 33-bit wrap after 26.5h, a broadcast that reconnected) is covered by a unit test only: its segment is placed right after the last one.
+- **New field-log detail:** an `[S]` sample ends with `ranges=N` when the stand-in's buffer has a hole. None was seen in any run above.
+- `ourTwitchAdSolutionsVersion` 816.
+
 ### Fork (aurainsignia): vaft-testing 715.4.1
 - **The field log now says when the VOD stand-in's sound goes on and off, at what volume, and why.** New lines `VOD stand-in: sound on at 48%, the player's own volume` and `VOD stand-in: sound off — …`, at most 12 a break. Each `[S]` sample carries `vol=48` while the stand-in is not muted.
   - **Why:** on 715.4.0 the stand-in covered a 180s break in the user's Firefox (shown 178.4s, 20 segments, no stall). The user heard the streamer's voice but not the sound of the stream he was watching, which had been audible before the break. The log recorded `muted` only, so it could not say what the stand-in's sound was doing.
@@ -24,12 +48,12 @@
     - A 186s commercial of 9 to 11 ads began at 18:47:07 and at 19:05:12, on all 4 sessions already open, in the same poll.
     - Every session opened while it ran got the ad too, numbered from 0. That held for all 53 `playerType`/`platform` pairs tried two minutes in.
     - Sessions opened after it ended were clean. So a viewer already watching has no clean live stream until their own ad ends.
-  - **The recording is not.** The broadcast is recorded as a VOD while live (`stream.archiveVideo`, status `RECORDING`). Its playlist is fMP4, gains a 10s segment every 10s, and ends 5 to 14s behind the broadcast clock. It carried no ad and no discontinuity through a break, and its segments can be fetched from twitch.tv without a login.
+  - **The recording is not.** The broadcast is recorded as a VOD while live (`stream.archiveVideo`, status `RECORDING`). Its playlist is fMP4 (on klean; most channels' are MPEG-TS, see 715.4.2), gains a 10s segment every 10s, and ends 5 to 14s behind the broadcast clock. It carried no ad and no discontinuity through a break, and its segments can be fetched from twitch.tv without a login.
   - **How it runs:** it starts once the worker reports every backup ad-laden or main held (`allBackupsAdLaden`), or reports that the player is handed blanked ad segments (`isStrippingAdSegments`, the banner's `stripping`). It covers the player only after the player has shown no new frame for 2s, and uncovers it after 1s of frames. If the player has a stream without the ad for 10s, it stops fetching. Sound follows the player's own volume and mute. The ad card adds `Showing the stream from its recording, about 25s behind live`.
   - **Kept apart from Twitch's player:** the element sits in a closed shadow root, so no page script finds it and none of its media events reach the page's listeners. It takes no pointer input. Twitch's player is never handed these segments, so a failure here only puts the blank picture back.
   - **Measured live, klean, Firefox 161, headless, 19:05 break (11 ads, 186s):** the recording was ready 0.9s after it was needed and covered the player 2.0s after. It then showed new frames in 187 of 187 sampled seconds at 1080p60, with no stall and 10 to 22s buffered ahead, 27s behind the broadcast. It came off 1s after the player's first live frame. The player went on at 1080p60, in step, with no reload.
   - **Background tab:** a browser may stop decoding video in a hidden tab, which would hold its frame count still while its sound plays on. There the player's moving playhead is the sign of life, the rule runs on the clock (a hidden tab's timers tick once a second), and the stand-in is muted in the same tick the player's playhead moves. In Firefox 161 the frame count kept rising in hidden tabs, headless and in the user's window, so both signs agreed.
-  - **Limits:** a channel that keeps no VODs, or keeps them for subscribers only, has no recording to show, and the break stays blank as before. The sound is the recording's, which can lack audio the streamer keeps out of VODs (see 715.4.1). The picture runs about 25s behind chat during the break and jumps forward when it ends. The first 2 to 5s of a break are still blank.
+  - **Limits:** a channel that keeps no VODs, or keeps them for subscribers only, has no recording to show, and the break stays blank as before. The sound is the recording's, which can lack audio the streamer keeps out of VODs (see 715.4.1). Before 715.4.2 it also failed on every channel whose recording is MPEG-TS. The picture runs about 25s behind chat during the break and jumps forward when it ends. The first 2 to 5s of a break are still blank.
 - **Reloading the page during such a break starts it again.** A session opened while the commercial runs gets a full 186s of its own: the 18:31 page load was one, and sessions opened 80s later were already clean. The stand-in covers that case too.
 - **Field log:** `[S]` lines, one a second, sample the stand-in's own `<video>` beside the player's `[V]` lines. The worker's banner update now names the channel.
 - `ourTwitchAdSolutionsVersion` 814.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft-testing)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      715.4.1
+// @version      715.4.2
 // @description  Multiple solutions for blocking Twitch ads (vaft testing variant)
 // @updateURL    https://github.com/aurainsignia/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
 // @downloadURL  https://github.com/aurainsignia/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
@@ -48,7 +48,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 815;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 816;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -6042,7 +6042,7 @@
                     const si = describeVodStandIn();
                     if (si) {
                         fieldLogAppend('page  ', '[S] ' + (si.visible ? 'shown' : 'hidden') + ' t=' + si.t.toFixed(1) + ' rs=' + si.rs + (si.paused ? ' PAUSED' : '') + ' f+' + (lastStandInFrames >= 0 ? si.frames - lastStandInFrames : '?')
-                            + ' ahead=' + si.ahead.toFixed(1) + ' h=' + si.h + (Number.isFinite(si.behind) ? ' behind=' + si.behind.toFixed(0) : '') + (si.muted ? ' muted' : ' vol=' + Math.round(si.volume * 100)) + (si.stalls ? ' stalls=' + si.stalls : ''));
+                            + ' ahead=' + si.ahead.toFixed(1) + ' h=' + si.h + (Number.isFinite(si.behind) ? ' behind=' + si.behind.toFixed(0) : '') + (si.muted ? ' muted' : ' vol=' + Math.round(si.volume * 100)) + (si.stalls ? ' stalls=' + si.stalls : '') + (si.ranges > 1 ? ' ranges=' + si.ranges : ''));
                         lastStandInFrames = si.frames;
                     } else {
                         lastStandInFrames = -1;
@@ -6092,7 +6092,7 @@
     // playerType/platform pairs opened 2 minutes into it all carried it; sessions opened after it were clean.
     // There is then no live playlist without the ad, and blanking it leaves a black picture for three minutes.
     // The broadcast is also being recorded: stream.archiveVideo, status RECORDING. That recording's playlist is
-    // an fMP4 event playlist that gains a 10s segment every 10s, its newest segment ending 5-14s behind the
+    // an event playlist (fMP4 on klean, MPEG-TS on most channels: repackaged below) that gains a 10s segment every 10s, its newest segment ending 5-14s behind the
     // broadcast clock, and it carried no ad and no discontinuity through the break. So while every backup has
     // the ad, the recording is played in a separate <video> laid over the player, and removed when the player
     // shows frames again. Twitch's player is never handed these segments: a wrong step there has frozen it for
@@ -6174,6 +6174,294 @@
         const fresh = segs.filter((s) => s.seq > lastSeq);
         if (fresh.length > 3) { return { segments: fresh.slice(-2), skipped: fresh[fresh.length - 2].seq - lastSeq - 1 }; }
         return { segments: fresh, skipped: 0 };
+    }
+    // MPEG-TS recordings. Most channels' recordings are not fMP4 but MPEG-TS (HLS version 3, N.ts, no EXT-X-MAP):
+    // lucypyre, twitchrivals and officialzoxtv on 2026-12-11, against klean's fMP4. No usher parameter changes that
+    // (5 sets tried). MediaSource takes no MPEG-TS in Firefox or Chrome, so 715.4.0 failed there on its first
+    // append with "media error 4" and the break stayed black. Each segment is therefore repackaged here as one
+    // fMP4 fragment: H.264 and ADTS AAC only, the samples copied as they are, their timestamps kept.
+    // Measured on those recordings, source and transcodes: every segment starts on a keyframe with its SPS and
+    // PPS, timestamps run on from one segment to the next (1ms rounding in the video's), and B-frames occur in
+    // sources and transcodes alike, so decode and presentation times differ.
+    const VodTsAacRates = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+    function readVodTsTimestamp(b, o) {
+        return ((b[o] >> 1) & 7) * 1073741824 + b[o + 1] * 4194304 + (b[o + 2] >> 1) * 32768 + b[o + 3] * 128 + (b[o + 4] >> 1);
+    }
+    // One segment taken apart: the video and the audio elementary stream, each as one buffer, with where every
+    // PES packet starts in it and that packet's timestamps (90 kHz).
+    function demuxVodTs(bytes) {
+        if (!bytes || bytes.length < 376 || bytes[0] !== 0x47 || bytes[188] !== 0x47) { throw new Error('the recording\'s segment is neither fMP4 nor MPEG-TS'); }
+        const video = { type: 0, pid: -1, buf: null, pos: 0, pes: [], open: false };
+        const audio = { type: 0, pid: -1, buf: null, pos: 0, pes: [], open: false };
+        let pmtPid = -1;
+        const last = bytes.length - 187;
+        for (let o = 0; o < last; o += 188) {
+            if (bytes[o] !== 0x47) { continue; }
+            const pid = ((bytes[o + 1] & 0x1f) << 8) | bytes[o + 2];
+            const unitStart = (bytes[o + 1] & 0x40) !== 0;
+            const adaptation = (bytes[o + 3] >> 4) & 3;
+            const stop = o + 188;
+            let p = o + 4;
+            if (adaptation & 2) { p += 1 + bytes[o + 4]; }
+            if (!(adaptation & 1) || p >= stop) { continue; }
+            if (pid === 0 || pid === pmtPid) {
+                if (!unitStart) { continue; }
+                p += 1 + bytes[p];
+                if (p + 12 > stop) { continue; }
+                const sectionEnd = Math.min(stop, p + 3 + (((bytes[p + 1] & 0x0f) << 8) | bytes[p + 2]) - 4);
+                if (pid === 0) {
+                    if (bytes[p] !== 0) { continue; }
+                    for (let i = p + 8; i + 4 <= sectionEnd; i += 4) {
+                        if (((bytes[i] << 8) | bytes[i + 1]) !== 0) { pmtPid = ((bytes[i + 2] & 0x1f) << 8) | bytes[i + 3]; break; }
+                    }
+                } else if (bytes[p] === 2) {
+                    let i = p + 12 + (((bytes[p + 10] & 0x0f) << 8) | bytes[p + 11]);
+                    while (i + 5 <= sectionEnd) {
+                        const type = bytes[i];
+                        const streamPid = ((bytes[i + 1] & 0x1f) << 8) | bytes[i + 2];
+                        // 0x1b H.264, 0x24 HEVC, 0x01/0x02 MPEG video; 0x0f AAC in ADTS, 0x11 AAC in LATM, 0x03/0x04 MPEG audio, 0x81 AC-3
+                        if (video.pid < 0 && (type === 0x1b || type === 0x24 || type === 0x01 || type === 0x02)) { video.pid = streamPid; video.type = type; video.buf = new Uint8Array(bytes.length); }
+                        else if (audio.pid < 0 && (type === 0x0f || type === 0x11 || type === 0x03 || type === 0x04 || type === 0x81)) { audio.pid = streamPid; audio.type = type; audio.buf = new Uint8Array(bytes.length); }
+                        i += 5 + (((bytes[i + 3] & 0x0f) << 8) | bytes[i + 4]);
+                    }
+                }
+                continue;
+            }
+            const track = pid === video.pid ? video : (pid === audio.pid ? audio : null);
+            if (!track) { continue; }
+            if (unitStart) {
+                track.open = false;
+                if (p + 9 > stop || bytes[p] !== 0 || bytes[p + 1] !== 0 || bytes[p + 2] !== 1) { continue; }
+                const flags = bytes[p + 7];
+                const pts = (flags & 0x80) ? readVodTsTimestamp(bytes, p + 9) : NaN;
+                track.pes.push({ start: track.pos, pts: pts, dts: (flags & 0x40) ? readVodTsTimestamp(bytes, p + 14) : pts });
+                p += 9 + bytes[p + 8];
+                track.open = true;
+            }
+            if (!track.open || p >= stop) { continue; }
+            track.buf.set(bytes.subarray(p, stop), track.pos);
+            track.pos += stop - p;
+        }
+        return { video: video, audio: audio };
+    }
+    // The NAL units between two offsets of an Annex B stream, as [start, end) pairs appended to `out`.
+    function scanVodAnnexB(buf, from, to, out) {
+        let i = from, nal = -1;
+        const last = to - 2;
+        while (i < last) {
+            const b = buf[i + 2];
+            if (b > 1) { i += 3; continue; }
+            if (b === 0) { i++; continue; }
+            if (buf[i] === 0 && buf[i + 1] === 0) {
+                if (nal >= 0) {
+                    let e = i;
+                    while (e > nal && buf[e - 1] === 0) { e--; }
+                    if (e > nal) { out.push(nal, e); }
+                }
+                nal = i + 3;
+            }
+            i += 3;
+        }
+        if (nal >= 0) {
+            let e = to;
+            while (e > nal && buf[e - 1] === 0) { e--; }
+            if (e > nal) { out.push(nal, e); }
+        }
+    }
+    // The video stream as samples, one per access unit (frame). An access unit starts at its delimiter (NAL type 9);
+    // in a stream without delimiters, at the first SEI, SPS, PPS or first slice of a picture that follows another
+    // picture's slices. It does not always start where a PES packet starts: Twitch's transcodes cut packets
+    // anywhere (lucypyre 720p60, 2026-12-11: 4 of the first 14 packets began inside a frame, flagged by
+    // data_alignment_indicator 0), and a packet's timestamps belong to the access unit that starts in it. The
+    // delimiters are left out of the samples.
+    function buildVodTsVideoSamples(video) {
+        const buf = video.buf, pes = video.pes, all = [], samples = [], nals = [];
+        scanVodAnnexB(buf, 0, video.pos, all);
+        let sps = null, pps = null, current = null, sawSlice = false, at = -1, used = -1;
+        for (let j = 0; j < all.length; j += 2) {
+            const from = all[j], to = all[j + 1];
+            const type = buf[from] & 0x1f;
+            const slice = type === 1 || type === 5;
+            if (type === 9 || !current || (sawSlice && (type === 6 || type === 7 || type === 8 || (slice && (buf[from + 1] & 0x80) !== 0)))) {
+                while (at + 1 < pes.length && pes[at + 1].start <= from - 3) { at++; }
+                let k = at;
+                if (k <= used && k + 1 < pes.length && pes[k + 1].start <= from) { k++; }// the packet boundary fell inside this start code
+                if (k < 0 || k <= used) { throw new Error('the recording\'s packets do not give every frame a timestamp, which the stand-in needs'); }
+                if (!Number.isFinite(pes[k].pts)) { throw new Error('a frame of the recording carries no timestamp'); }
+                used = k;
+                current = { pts: pes[k].pts, dts: pes[k].dts, key: false, size: 0, nalFrom: nals.length, nalTo: nals.length, duration: 0 };
+                samples.push(current);
+                sawSlice = false;
+            }
+            if (type === 9) { continue; }
+            if (slice) { sawSlice = true; if (type === 5) { current.key = true; } }
+            else if (type === 7 && !sps) { sps = buf.slice(from, to); }
+            else if (type === 8 && !pps) { pps = buf.slice(from, to); }
+            nals.push(from, to);
+            current.size += 4 + to - from;
+            current.nalTo = nals.length;
+        }
+        return { samples: samples.filter(function(sample) { return sample.size > 0; }), nals: nals, sps: sps, pps: pps };
+    }
+    // The AAC frames of an ADTS stream as [start, length] pairs without their headers, and the stream's format.
+    function scanVodAdts(audio) {
+        const buf = audio.buf, n = audio.pos, frames = [];
+        let q = 0, objectType = 0, rateIndex = 0, channels = 0;
+        while (q + 7 <= n) {
+            if (buf[q] !== 0xff || (buf[q + 1] & 0xf6) !== 0xf0) { q++; continue; }
+            const length = ((buf[q + 3] & 3) << 11) | (buf[q + 4] << 3) | (buf[q + 5] >> 5);
+            const header = (buf[q + 1] & 1) ? 7 : 9;
+            if (length <= header) { q++; continue; }
+            if (q + length > n) { break; }
+            if (buf[q + 6] & 3) { throw new Error('the recording\'s sound packs several blocks into one AAC frame, which the stand-in does not take apart'); }
+            if (!frames.length) { objectType = (buf[q + 2] >> 6) + 1; rateIndex = (buf[q + 2] >> 2) & 15; channels = ((buf[q + 2] & 1) << 2) | (buf[q + 3] >> 6); }
+            frames.push(q + header, length - header);
+            q += length;
+        }
+        return { frames: frames, objectType: objectType, rateIndex: rateIndex, rate: VodTsAacRates[rateIndex] || 0, channels: channels, firstPts: audio.pes.length ? audio.pes[0].pts : NaN };
+    }
+    function vodMp4Words() {
+        const out = new Uint8Array(arguments.length * 4);
+        for (let i = 0; i < arguments.length; i++) {
+            const v = arguments[i];
+            out[i * 4] = (v >>> 24) & 255; out[i * 4 + 1] = (v >>> 16) & 255; out[i * 4 + 2] = (v >>> 8) & 255; out[i * 4 + 3] = v & 255;
+        }
+        return out;
+    }
+    function vodMp4Box(type) {
+        let size = 8;
+        for (let i = 1; i < arguments.length; i++) { size += arguments[i].length; }
+        const out = new Uint8Array(size);
+        out.set(vodMp4Words(size), 0);
+        for (let i = 0; i < 4; i++) { out[4 + i] = type.charCodeAt(i); }
+        let o = 8;
+        for (let i = 1; i < arguments.length; i++) { out.set(arguments[i], o); o += arguments[i].length; }
+        return out;
+    }
+    // The fMP4 init segment for the repackaged recording: track 1 the H.264 video on a 90 kHz clock, track 2 (when
+    // `audio` is given) the AAC sound on its sample rate's clock.
+    function buildVodTsInit(sps, pps, width, height, audio) {
+        const matrix = vodMp4Words(0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000);
+        const emptyTables = [vodMp4Box('stts', vodMp4Words(0, 0)), vodMp4Box('stsc', vodMp4Words(0, 0)), vodMp4Box('stsz', vodMp4Words(0, 0, 0)), vodMp4Box('stco', vodMp4Words(0, 0))];
+        const dinf = vodMp4Box('dinf', vodMp4Box('dref', vodMp4Words(0, 1), vodMp4Box('url ', vodMp4Words(1))));
+        const trak = function(id, isVideo, timescale, entry) {
+            return vodMp4Box('trak',
+                vodMp4Box('tkhd', vodMp4Words(7, 0, 0, id, 0, 0, 0, 0, 0, isVideo ? 0 : 0x01000000), matrix, vodMp4Words(isVideo ? width * 65536 : 0, isVideo ? height * 65536 : 0)),
+                vodMp4Box('mdia',
+                    vodMp4Box('mdhd', vodMp4Words(0, 0, 0, timescale, 0, 0x55c40000)),
+                    vodMp4Box('hdlr', vodMp4Words(0, 0), isVideo ? [118, 105, 100, 101] : [115, 111, 117, 110], vodMp4Words(0, 0, 0), [0]),
+                    vodMp4Box('minf', isVideo ? vodMp4Box('vmhd', vodMp4Words(1, 0, 0)) : vodMp4Box('smhd', vodMp4Words(0, 0)), dinf,
+                        vodMp4Box('stbl', vodMp4Box('stsd', vodMp4Words(0, 1), entry), emptyTables[0], emptyTables[1], emptyTables[2], emptyTables[3]))));
+        };
+        const avcC = vodMp4Box('avcC', [1, sps[1], sps[2], sps[3], 0xff, 0xe1, sps.length >> 8, sps.length & 255], sps, [1, pps.length >> 8, pps.length & 255], pps);
+        const avc1 = vodMp4Box('avc1', vodMp4Words(0, 1, 0, 0, 0, 0, width * 65536 + height, 0x00480000, 0x00480000, 0), [0, 1], new Uint8Array(32), [0, 0x18, 0xff, 0xff], avcC);
+        const parts = [
+            vodMp4Box('mvhd', vodMp4Words(0, 0, 0, 90000, 0, 0x00010000, 0x01000000, 0, 0), matrix, vodMp4Words(0, 0, 0, 0, 0, 0, audio ? 3 : 2)),
+            trak(1, true, 90000, avc1)
+        ];
+        const trex = [vodMp4Box('trex', vodMp4Words(0, 1, 1, 0, 0, 0))];
+        if (audio) {
+            const config = [(audio.objectType << 3) | (audio.rateIndex >> 1), ((audio.rateIndex & 1) << 7) | (audio.channels << 3)];
+            const esds = vodMp4Box('esds', vodMp4Words(0), [0x03, 25, 0, 2, 0, 0x04, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 2, config[0], config[1], 0x06, 1, 2]);
+            parts.push(trak(2, false, audio.rate, vodMp4Box('mp4a', vodMp4Words(0, 1, 0, 0), [0, audio.channels, 0, 16], vodMp4Words(0, (audio.rate & 0xffff) * 65536), esds)));
+            trex.push(vodMp4Box('trex', vodMp4Words(0, 2, 1, 0, 0, 0)));
+        }
+        parts.push(vodMp4Box.apply(null, ['mvex'].concat(trex)));
+        const ftyp = vodMp4Box('ftyp', [105, 115, 111, 109], vodMp4Words(512), [105, 115, 111, 109, 105, 115, 111, 54, 97, 118, 99, 49, 109, 112, 52, 49]);
+        const moov = vodMp4Box.apply(null, ['moov'].concat(parts));
+        const out = new Uint8Array(ftyp.length + moov.length);
+        out.set(ftyp, 0);
+        out.set(moov, ftyp.length);
+        return out;
+    }
+    // One MPEG-TS segment as one fMP4 fragment (moof + mdat). `state` carries what must run on between segments:
+    // { seq, initKey, offset, nextDts, nextAudio, audioKey, audioFormat }, zero/empty/NaN to begin with. Returns the
+    // fragment, and an init segment whenever the stream's parameters are new. Timestamps pass through unchanged
+    // unless the recording's clock jumps by more than a second against where the last segment ended (a 33-bit
+    // wrap after 26.5h, a broadcast that reconnected, segments skipped to catch up): then the new segment is
+    // placed right after the last one, so the picture carries on instead of stopping at a hole.
+    function transmuxVodTsSegment(state, bytes, width, height) {
+        const parts = demuxVodTs(bytes);
+        if (parts.video.type !== 0x1b) { throw new Error(parts.video.type ? 'the recording\'s video is not H.264 (MPEG-TS stream type 0x' + parts.video.type.toString(16) + ')' : 'the recording\'s segment lists no video stream'); }
+        if (parts.audio.type && parts.audio.type !== 0x0f) { throw new Error('the recording\'s sound is not AAC in ADTS (MPEG-TS stream type 0x' + parts.audio.type.toString(16) + ')'); }
+        const v = buildVodTsVideoSamples(parts.video);
+        let firstKey = 0;
+        while (firstKey < v.samples.length && !v.samples[firstKey].key) { firstKey++; }
+        const samples = v.samples.slice(firstKey);
+        const n = samples.length;
+        if (!n) { throw new Error('a segment of the recording holds no keyframe'); }
+        const ref = samples[0].dts;
+        const unwrap = function(t) { return t - ref > 4294967296 ? t - 8589934592 : (ref - t > 4294967296 ? t + 8589934592 : t); };
+        let reanchored = false;
+        if (Number.isFinite(state.nextDts) && Math.abs(ref + state.offset - state.nextDts) > 90000) { state.offset = state.nextDts - ref; reanchored = true; }
+        let videoBytes = 0;
+        for (let i = 0; i < n; i++) {
+            const s = samples[i];
+            s.dts = unwrap(s.dts) + state.offset;
+            s.pts = unwrap(s.pts) + state.offset;
+            videoBytes += s.size;
+            if (i > 0) { samples[i - 1].duration = Math.max(1, s.dts - samples[i - 1].dts); }
+        }
+        samples[n - 1].duration = n > 1 ? Math.max(1, Math.round((samples[n - 1].dts - samples[0].dts) / (n - 1))) : 3000;
+        state.nextDts = samples[n - 1].dts + samples[n - 1].duration;
+        const a = parts.audio.type ? scanVodAdts(parts.audio) : null;
+        const heard = !!(a && a.frames.length && a.rate && a.channels && Number.isFinite(a.firstPts));
+        if (!state.initKey && !heard) { throw new Error('the recording\'s first segment carries no AAC sound'); }
+        const m = heard ? a.frames.length / 2 : 0;
+        let audioBase = 0, audioBytes = 0;
+        if (m) {
+            audioBase = Math.max(0, Math.round((unwrap(a.firstPts) + state.offset) * a.rate / 90000));
+            if (Number.isFinite(state.nextAudio) && Math.abs(audioBase - state.nextAudio) <= 2) { audioBase = state.nextAudio; }
+            state.nextAudio = audioBase + m * 1024;
+            for (let i = 1; i < a.frames.length; i += 2) { audioBytes += a.frames[i]; }
+            state.audioKey = a.objectType + '/' + a.rateIndex + '/' + a.channels;
+            state.audioFormat = { objectType: a.objectType, rateIndex: a.rateIndex, rate: a.rate, channels: a.channels };
+        }
+        let init = null;
+        if (v.sps && v.pps) {
+            const key = Array.prototype.join.call(v.sps, ',') + '|' + Array.prototype.join.call(v.pps, ',') + '|' + state.audioKey;
+            if (key !== state.initKey) { init = buildVodTsInit(v.sps, v.pps, width, height, state.audioFormat); state.initKey = key; }
+        } else if (!state.initKey) { throw new Error('the recording\'s first segment carries no H.264 parameter sets'); }
+        const moofSize = 8 + 16 + (8 + 16 + 20 + 20 + 16 * n) + (m ? 8 + 24 + 20 + 20 + 4 * m : 0);
+        const out = new Uint8Array(moofSize + 8 + videoBytes + audioBytes);
+        const view = new DataView(out.buffer);
+        let o = 0;
+        const head = function(size, type) { view.setUint32(o, size); for (let i = 0; i < 4; i++) { out[o + 4 + i] = type.charCodeAt(i); } o += 8; };
+        const word = function(value) { view.setUint32(o, value); o += 4; };
+        const time = function(value) { view.setUint32(o, Math.floor(value / 4294967296)); view.setUint32(o + 4, value % 4294967296); o += 8; };
+        head(moofSize, 'moof');
+        head(16, 'mfhd'); word(0); word(++state.seq);
+        head(8 + 16 + 20 + 20 + 16 * n, 'traf');
+        head(16, 'tfhd'); word(0x020000); word(1);// default-base-is-moof
+        head(20, 'tfdt'); word(0x01000000); time(samples[0].dts);
+        head(20 + 16 * n, 'trun'); word(0x01000f01); word(n); word(moofSize + 8);// data offset, and per sample: duration, size, flags, composition offset
+        for (let i = 0; i < n; i++) {
+            const s = samples[i];
+            word(s.duration); word(s.size); word(s.key ? 0x02000000 : 0x01010000);
+            view.setInt32(o, s.pts - s.dts); o += 4;
+        }
+        if (m) {
+            head(8 + 24 + 20 + 20 + 4 * m, 'traf');
+            head(24, 'tfhd'); word(0x020028); word(2); word(1024); word(0x02000000);// default-base-is-moof, default duration and flags
+            head(20, 'tfdt'); word(0x01000000); time(audioBase);
+            head(20 + 4 * m, 'trun'); word(0x000201); word(m); word(moofSize + 8 + videoBytes);// data offset, and per sample: size
+            for (let i = 1; i < a.frames.length; i += 2) { word(a.frames[i]); }
+        }
+        head(8 + videoBytes + audioBytes, 'mdat');
+        const vbuf = parts.video.buf;
+        for (let i = 0; i < n; i++) {
+            const s = samples[i];
+            for (let j = s.nalFrom; j < s.nalTo; j += 2) {
+                const length = v.nals[j + 1] - v.nals[j];
+                view.setUint32(o, length);
+                out.set(vbuf.subarray(v.nals[j], v.nals[j + 1]), o + 4);
+                o += 4 + length;
+            }
+        }
+        if (m) {
+            for (let i = 0; i < a.frames.length; i += 2) { out.set(parts.audio.buf.subarray(a.frames[i], a.frames[i] + a.frames[i + 1]), o); o += a.frames[i + 1]; }
+        }
+        return { init: init, media: out, frames: n, audioFrames: m, reanchored: reanchored };
     }
     // The player's signs of life since the last tick. A visible tab is judged by new frames. A browser may stop
     // decoding video in a hidden tab, which would hold the frame count still while the sound plays on, so there
@@ -6333,7 +6621,7 @@
         try { if (s.host) { s.host.remove(); } } catch {}
         if (failed) { vodStandInState.lastFailAt = Date.now(); }
         vodStandInLog((failed ? 'gave up — ' : 'ended — ') + reason + ' (shown ' + (shownFor / 1000).toFixed(1) + 's, ' + s.appended + ' segment(s), ' + (s.bytes / 1048576).toFixed(1) + ' MB, ' + s.stalls + ' stall(s)'
-            + (s.firstShownAt ? ', first shown ' + ((s.firstShownAt - s.startedAt) / 1000).toFixed(1) + 's after it was needed' : ', never shown') + ')');
+            + (s.firstShownAt ? ', first shown ' + ((s.firstShownAt - s.startedAt) / 1000).toFixed(1) + 's after it was needed' : ', never shown') + (s.tsSegments ? ', MPEG-TS repackaged in at most ' + Math.round(s.tsMaxMs) + 'ms a segment' : '') + ')');
     }
     function startVodStandIn(channelName) {
         if (vodStandInState.session || !channelName) { return; }
@@ -6345,7 +6633,8 @@
             channel: channelName, startedAt: now, abort: new AbortController(), stopped: false, host: null, video: null, ms: null, sb: null, objectUrl: '',
             mediaUrl: '', base: '', variant: null, streamStartMs: 0, mediaToStream: NaN, jumpToEnd: false, noteBehind: -1, lastSeq: -1, lastInit: '', appended: 0, bytes: 0, stalls: 0, lastAppendAt: 0, started: false, ready: false,
             cover: { activeSince: 0, idleSince: 0, visible: false, audible: false, done: false }, mainEl: null, mainFrames: -1, mainPlayhead: 0, needed: true, unneededSince: 0, breakOverAt: 0,
-            shownMs: 0, shownSince: 0, firstShownAt: 0, mutedByPolicy: false, soundLogs: 0, lastSlowLogAt: 0, waitingSince: 0, tickTimer: 0
+            shownMs: 0, shownSince: 0, firstShownAt: 0, mutedByPolicy: false, soundLogs: 0, lastSlowLogAt: 0, waitingSince: 0, tickTimer: 0,
+            ts: { seq: 0, initKey: '', offset: 0, nextDts: NaN, nextAudio: NaN, audioKey: '', audioFormat: null }, tsSegments: 0, tsMaxMs: 0
         };
         vodStandInState.sessions++;
         s.tickTimer = setInterval(vodStandInTick, VodStandInTickMs);
@@ -6421,8 +6710,27 @@
                     const bytes = await segResponse.arrayBuffer();
                     const took = Date.now() - t0;
                     if (s.stopped) { return; }
+                    let media = bytes;
+                    if (!seg.init) {
+                        // No init segment in the playlist: an MPEG-TS recording (see transmuxVodTsSegment). A segment it cannot
+                        // take apart will not come apart on a second try either, so that ends the stand-in with its reason.
+                        const m0 = performance.now();
+                        let made = null;
+                        try { made = transmuxVodTsSegment(s.ts, new Uint8Array(bytes), s.variant.width, s.variant.height); } catch (err) { err.vodStandInFatal = true; throw err; }
+                        const madeMs = performance.now() - m0;
+                        if (!s.tsSegments) {
+                            vodStandInLog('the recording is MPEG-TS, which the browser cannot play from a MediaSource: repackaging each segment as fMP4 in the page (the first, '
+                                + (bytes.byteLength / 1048576).toFixed(1) + ' MB with ' + made.frames + ' frames, took ' + madeMs.toFixed(0) + 'ms)');
+                        } else if (made.reanchored) {
+                            vodStandInLog('the recording\'s clock jumped between two segments; the new one is placed right after the last');
+                        }
+                        s.tsSegments++;
+                        if (madeMs > s.tsMaxMs) { s.tsMaxMs = madeMs; }
+                        if (made.init) { await vodStandInAppend(s, made.init); }
+                        media = made.media;
+                    }
                     await vodStandInTrim(s);
-                    await vodStandInAppend(s, bytes);
+                    await vodStandInAppend(s, media);
                     s.lastSeq = seg.seq;
                     try { const sbuf = s.video.buffered; if (sbuf.length) { s.mediaToStream = (seg.start + seg.duration) - sbuf.end(sbuf.length - 1); } } catch {}
                     s.appended++;
@@ -6447,7 +6755,7 @@
             } catch (err) {
                 if (s.stopped) { return; }
                 failures++;
-                if (failures >= 4 || /ad markers|has ended|SourceBuffer/.test(err && err.message || '')) { throw err; }
+                if (failures >= 4 || (err && err.vodStandInFatal) || /ad markers|has ended|SourceBuffer/.test(err && err.message || '')) { throw err; }
             }
             await vodStandInSleep(VodStandInPollMs, signal);
         }
@@ -6598,7 +6906,7 @@
             visible: s.cover.visible, audible: s.cover.audible, started: s.started, ready: s.ready, needed: s.needed,
             t: v ? +v.currentTime.toFixed(2) : 0, rs: v ? v.readyState : 0, paused: v ? v.paused : true, muted: v ? v.muted : true, volume: v ? +v.volume.toFixed(2) : 0,
             frames: frames, h: v ? v.videoHeight : 0, ahead: v ? +vodStandInBufferedAhead(v).toFixed(1) : 0, behind: +vodStandInBehindSeconds(s).toFixed(1),
-            appended: s.appended, stalls: s.stalls, sameBox: sameBox
+            appended: s.appended, stalls: s.stalls, sameBox: sameBox, ranges: v ? v.buffered.length : 0, repackaged: s.tsSegments > 0
         };
     }
     const pauseLogState = { count: 0, pausedAt: 0, logged: false, lastEl: null };
