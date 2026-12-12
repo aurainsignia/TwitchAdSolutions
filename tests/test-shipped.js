@@ -11535,16 +11535,19 @@ function forkVodStandIn() {
             c = fresh();
             assert.deepStrictEqual([tick({ mainDry: true }, 1000).visible, tick({ mainDry: true }, 1000).visible], [false, true]);
         });
-        check(file + ': the played-out sign needs blanked ad segments, a stopped player with nothing buffered ahead, no pause by the viewer, and is for the first cover of a break only', () => {
+        check(file + ': the played-out sign needs blanked ad segments and no backup without the ad, a stopped player with nothing buffered ahead, no pause by the viewer, and is for the first cover of a break only', () => {
             const tick = extractFunction(file, 'vodStandInTick');
-            const line = 'const mainDry = !!(s.stripping && !s.firstShownAt && main && !viewerPaused && (main.paused || main.readyState < 3) && vodStandInBufferedAhead(main) < VodStandInDryAheadSeconds);';
+            const line = 'const mainDry = !!(s.nothingComing && !s.firstShownAt && main && !viewerPaused && (main.paused || main.readyState < 3) && vodStandInBufferedAhead(main) < VodStandInDryAheadSeconds);';
             assert.ok(tick.includes(line), 'the rule as written');
             assert.ok(tick.indexOf('const viewerPaused = ') > 0 && tick.indexOf('const viewerPaused = ') < tick.indexOf(line), 'the viewer\'s pause is known first');
             assert.ok(tick.indexOf(line) < tick.indexOf('s.cover = decideVodStandInCover('), 'and it is read before the cover decision');
             assert.ok(tick.includes('needed: s.needed, mainDry: mainDry, breakOverForMs:'), 'passed to the decision');
             const track = extractFunction(file, 'trackVodStandIn');
-            assert.ok(track.includes('s.stripping = !!(data.hasAds && data.isStrippingAdSegments);'), 'from the worker, once a poll');
-            assert.ok(track.includes('if (vodStandInState.session) { vodStandInState.session.stripping = !!data.isStrippingAdSegments; }'), 'and known from the first poll of a break');
+            // 715.4.6: blanked segments alone are not enough. While the worker is still looking for a backup, one
+            // without the ad may arrive a second after the player runs dry, and the recording would flash up before it.
+            assert.ok(track.includes('s.nothingComing = !!(data.hasAds && data.isStrippingAdSegments && data.allBackupsAdLaden);'), 'from the worker, once a poll: blanked, and no backup without the ad');
+            assert.ok(track.includes('if (vodStandInState.session) { vodStandInState.session.nothingComing = !!(data.isStrippingAdSegments && data.allBackupsAdLaden); }'), 'and known from the first poll of a break');
+            assert.ok(/allBackupsAdLaden: streamInfo\.AllBackupsAdLadenAt > 0 \|\| streamInfo\.MainHeldForAdsAt > 0,/.test(src), 'the worker\'s word covers both: every backup had the ad, or main is held through it');
             const t = load([extractFunction(file, 'vodStandInBufferedAhead')], ['vodStandInBufferedAhead'], constants + '\n');
             const video = (currentTime, ranges) => ({ currentTime: currentTime, buffered: { length: ranges.length, start: (i) => ranges[i][0], end: (i) => ranges[i][1] } });
             assert.ok(t.vodStandInBufferedAhead(video(435.4, [[407.4, 435.5]])) < 0.3, '0.1s ahead, as in the field log: played out');

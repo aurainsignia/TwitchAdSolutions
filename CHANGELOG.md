@@ -1,12 +1,21 @@
 ## Unreleased
 
+### Fork (aurainsignia): vaft-testing 715.4.6
+- **715.4.5's quick cover now waits for the worker's word that no backup stream is without the ad.** 715.4.5 covered a played-out player on the next tick whenever its ad segments were blanked. While the worker is still looking for a backup, a stream without the ad can arrive a second after the player runs dry, and the recording, 25s behind and with sound, would have flashed up before it. Found in review, not seen.
+  - **Now** the quick cover also needs `allBackupsAdLaden` from the worker: every backup type had the ad this break, or main is being held through it. Until then the 2s wait applies, as before 715.4.5.
+  - **Measured (Firefox 162, headless):** two runs on one channel.
+    - Simulated break on a playing stream: the cover came 0.5 and 0.6s after Twitch's player paused, as on 715.4.5 (715.4.4: 2.2 and 2.4s). No stall.
+    - Real pre-rolls on page load (51 and 60s): covered 1.5s after the stand-in was called for both times (715.4.5: 1.0s, 715.4.4: 2.3s), shown 46.8 and 58.2s without a stall. The worker's word arrives a poll after the search ends.
+  - **Not measured:** a break in which a backup without the ad arrives, a playing stream that runs dry in a real break, and the user's own browser.
+- `ourTwitchAdSolutionsVersion` 820.
+
 ### Fork (aurainsignia): vaft-testing 715.4.5
 - **A shorter freeze at the start of a break that the VOD stand-in covers.** The stand-in covered the player only once it had shown no new frame for 2s. In a break whose ad segments are blanked, Twitch's player plays out the second or two it has buffered and stops, and the stand-in, by then ready and playing out of sight, still waited out the 2s. In a field log of four breaks on one channel the cover came 2.2 to 2.5s after the player stopped.
   - **Now:** when the worker reports blanked ad segments and the player has stopped with less than 0.3s buffered ahead of its playhead, the stand-in covers it on the next tick (0.25s). This applies to the first cover of a break only, and not while the viewer has paused the player. Everywhere else the 2s wait stands: it is there for a player that only hiccups, and without it a player that comes and goes would swap places with the stand-in every second.
   - **The cover line now says how long it took:** `covering the player 1.0s after it was needed, 0.8s after the player ran out of stream, about 21s behind the broadcast`.
   - **Measured (Firefox 162, headless):** two runs of each version on one channel.
     - Simulated break on a playing stream: the cover came 0.5 and 0.6s after Twitch's player paused (715.4.4: 2.2 and 2.4s). After the break the two versions behaved alike.
-    - Real pre-rolls on page load (51 to 60s): covered 1.0s after the break was detected both times (715.4.4: 2.3s both times), shown 58.0 and 59.2s without a stall.
+    - Real pre-rolls on page load (51 to 60s): covered 1.0s after the stand-in was called for both times, about 3.5s after the break was detected (715.4.4: 2.3s, about 4.8s). Shown 58.0 and 59.2s without a stall.
     - One real 147s midroll that a page loaded into, on a build without the first-cover limit: covered 1.0s after it was needed, shown 137.3s, no stall.
   - **Not measured:** a playing stream that runs dry in a real break, and the user's own browser.
 - `ourTwitchAdSolutionsVersion` 819.
