@@ -11501,6 +11501,56 @@ function forkVodStandIn() {
             assert.strictEqual(tick({ breakOverForMs: 20000 }).done, false);
             assert.strictEqual(tick({ breakOverForMs: 20001 }).done, true);
         });
+        // 715.4.5. Field log, four breaks on one channel: Twitch's player stopped with nothing left to play and
+        // the stand-in, ready and playing out of sight since 1s into the break, covered it 2.2 to 2.5s later.
+        check(file + ': a player that has played out its buffer during a blanked ad is covered on the next tick, not after 2s', () => {
+            const t = load([extractFunction(file, 'decideVodStandInCover')], ['decideVodStandInCover'], constants);
+            const fresh = () => ({ activeSince: 0, idleSince: 0, visible: false, audible: false, done: false });
+            let c = fresh();
+            let now = 100000;
+            const tick = (input, stepMs) => {
+                now += (stepMs === undefined ? 250 : stepMs);
+                c = t.decideVodStandInCover(c, Object.assign({ now: now, mainAdvanced: false, ready: true, needed: true, mainDry: false, breakOverForMs: -1 }, input));
+                return c;
+            };
+            // While the player still plays what it had buffered, nothing is covered, however long the break has run.
+            for (let i = 0; i < 20; i++) { assert.strictEqual(tick({ mainAdvanced: true }).visible, false); }
+            // It runs out: the first tick without frames starts the clock, the next one covers.
+            assert.strictEqual(tick({ mainDry: true }).visible, false, 'one tick is not proof');
+            assert.deepStrictEqual([tick({ mainDry: true }).visible, c.audible], [true, true]);
+            // Without that sign the wait is still 2s.
+            c = fresh();
+            for (let i = 0; i < 8; i++) { assert.strictEqual(tick({}).visible, false, 'idle tick ' + (i + 1)); }
+            assert.strictEqual(tick({}).visible, true);
+            // Played out, but the stand-in has nothing to show yet, or a clean backup has made it unneeded: not covered.
+            c = fresh();
+            for (let i = 0; i < 12; i++) { assert.strictEqual(tick({ mainDry: true, ready: false }).visible, false); }
+            assert.strictEqual(tick({ mainDry: true }).visible, true, 'covered as soon as there is a picture');
+            c = fresh();
+            for (let i = 0; i < 12; i++) { assert.strictEqual(tick({ mainDry: true, needed: false }).visible, false); }
+            // A player that shows frames is not covered, whatever the flag says.
+            c = fresh();
+            for (let i = 0; i < 12; i++) { assert.strictEqual(tick({ mainDry: true, mainAdvanced: true }).visible, false); }
+            // In a hidden tab, where timers run once a second, the first idle tick starts the clock and the second covers.
+            c = fresh();
+            assert.deepStrictEqual([tick({ mainDry: true }, 1000).visible, tick({ mainDry: true }, 1000).visible], [false, true]);
+        });
+        check(file + ': the played-out sign needs blanked ad segments, a stopped player with nothing buffered ahead, no pause by the viewer, and is for the first cover of a break only', () => {
+            const tick = extractFunction(file, 'vodStandInTick');
+            const line = 'const mainDry = !!(s.stripping && !s.firstShownAt && main && !viewerPaused && (main.paused || main.readyState < 3) && vodStandInBufferedAhead(main) < VodStandInDryAheadSeconds);';
+            assert.ok(tick.includes(line), 'the rule as written');
+            assert.ok(tick.indexOf('const viewerPaused = ') > 0 && tick.indexOf('const viewerPaused = ') < tick.indexOf(line), 'the viewer\'s pause is known first');
+            assert.ok(tick.indexOf(line) < tick.indexOf('s.cover = decideVodStandInCover('), 'and it is read before the cover decision');
+            assert.ok(tick.includes('needed: s.needed, mainDry: mainDry, breakOverForMs:'), 'passed to the decision');
+            const track = extractFunction(file, 'trackVodStandIn');
+            assert.ok(track.includes('s.stripping = !!(data.hasAds && data.isStrippingAdSegments);'), 'from the worker, once a poll');
+            assert.ok(track.includes('if (vodStandInState.session) { vodStandInState.session.stripping = !!data.isStrippingAdSegments; }'), 'and known from the first poll of a break');
+            const t = load([extractFunction(file, 'vodStandInBufferedAhead')], ['vodStandInBufferedAhead'], constants + '\n');
+            const video = (currentTime, ranges) => ({ currentTime: currentTime, buffered: { length: ranges.length, start: (i) => ranges[i][0], end: (i) => ranges[i][1] } });
+            assert.ok(t.vodStandInBufferedAhead(video(435.4, [[407.4, 435.5]])) < 0.3, '0.1s ahead, as in the field log: played out');
+            assert.ok(t.vodStandInBufferedAhead(video(433.6, [[407.4, 434.7]])) > 0.3, '1.1s ahead: still playing its buffer');
+            assert.strictEqual(t.vodStandInBufferedAhead(video(435.6, [[407.4, 435.5]])), 0, 'past the end of the data');
+        });
         check(file + ': in a hidden tab the player\'s moving playhead is its sign of life, whether or not frames are counted there', () => {
             const t = load([extractFunction(file, 'readVodStandInMainSigns')], ['readVodStandInMainSigns']);
             const main = { paused: false, currentTime: 10, frames: 100, getVideoPlaybackQuality() { return { totalVideoFrames: this.frames }; } };

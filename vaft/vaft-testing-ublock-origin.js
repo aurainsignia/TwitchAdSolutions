@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 818;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 819;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -6013,6 +6013,8 @@ twitch-videoad.js text/javascript
     const VodStandInPollMs = 2000;
     const VodStandInTickMs = 250;
     const VodStandInShowAfterIdleMs = 2000;// the player must give no sign of life for this long before the stand-in covers it
+    const VodStandInShowWhenDryMs = 200;// or for this long, once it has played out everything it had while it is handed blanked ad segments
+    const VodStandInDryAheadSeconds = 0.3;// played out: stopped, with less than this buffered ahead of the playhead
     const VodStandInHideAfterActiveMs = 1000;// and is uncovered once the player has shown life for this long
     const VodStandInKeepAfterBreakMs = 20000;// after the break, wait this long for main's frames before uncovering anyway
     const VodStandInRetryAfterFailMs = 30000;
@@ -6393,7 +6395,9 @@ twitch-videoad.js text/javascript
     }
     // One tick of the cover decision. Pure: (state, input) -> state. The stand-in covers the player only while
     // the player gives no sign of life, and gives it back as soon as it does. By the clock, not by ticks: a
-    // hidden tab's timers run once a second.
+    // hidden tab's timers run once a second. The 2s wait is there for a player that only hiccups. A player that
+    // has played out its buffer while its playlist holds blanked ad segments (input.mainDry) has nothing more
+    // coming, so it is covered on the next tick: the 2s were a frozen picture at the start of every break.
     function decideVodStandInCover(prev, input) {
         const next = { activeSince: prev.activeSince, idleSince: prev.idleSince, visible: prev.visible, audible: false, done: false };
         if (input.mainAdvanced) {
@@ -6406,7 +6410,7 @@ twitch-videoad.js text/javascript
         const activeMs = next.activeSince ? input.now - next.activeSince : -1;
         const idleMs = next.idleSince ? input.now - next.idleSince : -1;
         if (next.visible && activeMs >= VodStandInHideAfterActiveMs) { next.visible = false; }
-        if (!next.visible && input.ready && input.needed && idleMs >= VodStandInShowAfterIdleMs) { next.visible = true; }
+        if (!next.visible && input.ready && input.needed && idleMs >= (input.mainDry ? VodStandInShowWhenDryMs : VodStandInShowAfterIdleMs)) { next.visible = true; }
         next.audible = next.visible && !next.activeSince;
         if (input.breakOverForMs >= 0 && (activeMs >= VodStandInHideAfterActiveMs || input.breakOverForMs > VodStandInKeepAfterBreakMs)) { next.done = true; next.visible = false; next.audible = false; }
         return next;
@@ -6545,7 +6549,7 @@ twitch-videoad.js text/javascript
             mediaUrl: '', base: '', variant: null, streamStartMs: 0, mediaToStream: NaN, jumpToEnd: false, noteBehind: -1, lastSeq: -1, lastInit: '', appended: 0, bytes: 0, stalls: 0, lastAppendAt: 0, started: false, ready: false,
             cover: { activeSince: 0, idleSince: 0, visible: false, audible: false, done: false }, mainEl: null, mainFrames: -1, mainPlayhead: 0, needed: true, unneededSince: 0, breakOverAt: 0,
             shownMs: 0, shownSince: 0, firstShownAt: 0, mutedByPolicy: false, soundLogs: 0, lastSlowLogAt: 0, waitingSince: 0, tickTimer: 0,
-            ts: { seq: 0, initKey: '', offset: 0, nextDts: NaN, nextAudio: NaN, audioKey: '', audioFormat: null }, tsSegments: 0, tsMaxMs: 0, heldHiddenAt: 0, hiddenHoldLogged: false, holdArmed: false, wasHidden: false, hiddenHoldSince: 0
+            ts: { seq: 0, initKey: '', offset: 0, nextDts: NaN, nextAudio: NaN, audioKey: '', audioFormat: null }, tsSegments: 0, tsMaxMs: 0, heldHiddenAt: 0, hiddenHoldLogged: false, holdArmed: false, wasHidden: false, hiddenHoldSince: 0, stripping: false, dryAt: 0
         };
         vodStandInState.sessions++;
         s.tickTimer = setInterval(vodStandInTick, VodStandInTickMs);
@@ -6753,7 +6757,13 @@ twitch-videoad.js text/javascript
                 vodStandInLog('the tab is in the background and the player has stopped fetching its playlist, so the break\'s end cannot be seen: keeping the recording on until the tab is shown again');
             }
             const wasVisible = s.cover.visible;
-            s.cover = decideVodStandInCover(s.cover, { now: now, mainAdvanced: signs.advanced, ready: s.ready, needed: s.needed, breakOverForMs: s.breakOverAt ? now - Math.max(s.breakOverAt, s.cover.visible ? s.heldHiddenAt : 0) : -1 });
+            // Played out: Twitch's player has stopped with nothing buffered ahead, while the worker hands it blanked
+            // ad segments. Not while the viewer has paused it: that player has not run out of anything. And only for
+            // the first cover of a break: a player that comes and goes later on gets the 2s wait, or the picture
+            // would jump between the two every second.
+            const mainDry = !!(s.stripping && !s.firstShownAt && main && !viewerPaused && (main.paused || main.readyState < 3) && vodStandInBufferedAhead(main) < VodStandInDryAheadSeconds);
+            if (mainDry && !s.dryAt) { s.dryAt = now; }
+            s.cover = decideVodStandInCover(s.cover, { now: now, mainAdvanced: signs.advanced, ready: s.ready, needed: s.needed, mainDry: mainDry, breakOverForMs: s.breakOverAt ? now - Math.max(s.breakOverAt, s.cover.visible ? s.heldHiddenAt : 0) : -1 });
             if (s.cover.done || workerSilent) {
                 stopVodStandIn(workerSilent ? 'the stream\'s playlists stopped arriving' : (s.cover.activeSince ? 'the player is playing again' : 'the break is over'), false);
                 return;
@@ -6771,7 +6781,7 @@ twitch-videoad.js text/javascript
                     if (!s.firstShownAt) {
                         s.firstShownAt = now;
                         const behind = vodStandInBehindSeconds(s);
-                        vodStandInLog('covering the player ' + ((now - s.startedAt) / 1000).toFixed(1) + 's after it was needed' + (Number.isFinite(behind) ? ', about ' + behind.toFixed(0) + 's behind the broadcast' : ''));
+                        vodStandInLog('covering the player ' + ((now - s.startedAt) / 1000).toFixed(1) + 's after it was needed' + (s.dryAt ? ', ' + ((now - s.dryAt) / 1000).toFixed(1) + 's after the player ran out of stream' : '') + (Number.isFinite(behind) ? ', about ' + behind.toFixed(0) + 's behind the broadcast' : ''));
                     }
                 } else {
                     s.shownMs += s.shownSince ? now - s.shownSince : 0;
@@ -6841,11 +6851,15 @@ twitch-videoad.js text/javascript
         if (s) {
             if (data.channelName && data.channelName !== s.channel) { stopVodStandIn('the channel changed', false); return; }
             s.needed = need;
+            s.stripping = !!(data.hasAds && data.isStrippingAdSegments);
             if (need) { s.unneededSince = 0; } else if (!s.unneededSince) { s.unneededSince = Date.now(); }
             if (data.hasAds) { s.breakOverAt = 0; } else if (!s.breakOverAt) { s.breakOverAt = Date.now(); }
             return;
         }
-        if (need && data.channelName && playerBufferState.isLive !== false) { startVodStandIn(data.channelName); }
+        if (need && data.channelName && playerBufferState.isLive !== false) {
+            startVodStandIn(data.channelName);
+            if (vodStandInState.session) { vodStandInState.session.stripping = !!data.isStrippingAdSegments; }
+        }
     }
     // What the stand-in is doing, for the field log's sampler and for tests. Null when there is none.
     function describeVodStandIn() {

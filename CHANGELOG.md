@@ -1,5 +1,16 @@
 ## Unreleased
 
+### Fork (aurainsignia): vaft-testing 715.4.5
+- **A shorter freeze at the start of a break that the VOD stand-in covers.** The stand-in covered the player only once it had shown no new frame for 2s. In a break whose ad segments are blanked, Twitch's player plays out the second or two it has buffered and stops, and the stand-in, by then ready and playing out of sight, still waited out the 2s. In a field log of four breaks on one channel the cover came 2.2 to 2.5s after the player stopped.
+  - **Now:** when the worker reports blanked ad segments and the player has stopped with less than 0.3s buffered ahead of its playhead, the stand-in covers it on the next tick (0.25s). This applies to the first cover of a break only, and not while the viewer has paused the player. Everywhere else the 2s wait stands: it is there for a player that only hiccups, and without it a player that comes and goes would swap places with the stand-in every second.
+  - **The cover line now says how long it took:** `covering the player 1.0s after it was needed, 0.8s after the player ran out of stream, about 21s behind the broadcast`.
+  - **Measured (Firefox 162, headless):** two runs of each version on one channel.
+    - Simulated break on a playing stream: the cover came 0.5 and 0.6s after Twitch's player paused (715.4.4: 2.2 and 2.4s). After the break the two versions behaved alike.
+    - Real pre-rolls on page load (51 to 60s): covered 1.0s after the break was detected both times (715.4.4: 2.3s both times), shown 58.0 and 59.2s without a stall.
+    - One real 147s midroll that a page loaded into, on a build without the first-cover limit: covered 1.0s after it was needed, shown 137.3s, no stall.
+  - **Not measured:** a playing stream that runs dry in a real break, and the user's own browser.
+- `ourTwitchAdSolutionsVersion` 819.
+
 ### Fork (aurainsignia): vaft-testing 715.4.4
 - **Fixed in 715.4.3's background-tab rule: the recording could play on from a background tab for a stream the viewer had left.** 715.4.3 kept the stand-in through the worker's silence whenever the tab was hidden. Leaving the stream during a break and switching tabs within 15s would have left the recording playing until the tab was shown. Found in review, not seen.
   - **Now the stand-in is kept in a background tab only if** the player was heard from within 6s of the tab being hidden (or since), the player's `<video>` is still in the page, the page is the channel's own (`/<channel>`, a page under it, or a player page with `?channel=`), and the viewer has not paused. Otherwise the old rule applies: it ends 15s after the last poll.
